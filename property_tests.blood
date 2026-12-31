@@ -1,0 +1,326 @@
+/// Zero-allocation (`@budget(max_heap_allocs: 0)`) proofs, `std.Tape` property round-trip
+/// tests, and zero-trap fuzzing tests for `stun_turn_wire`.
+namespace stun_turn_wire
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_and_verify_kernel(
+    stun_msg: [u8],
+    sha1_key: [u8],
+    sha256_key: [u8],
+    ch_frame: [u8],
+) -> u64 fails { StunError } {
+    assert is_stun(stun_msg)
+    assert demux_packet(stun_msg) == .Stun
+    assert is_channel_data(ch_frame)
+    assert demux_packet(ch_frame) == .ChannelData
+
+    let view: StunMessageView = StunMessageView.parse_verified(stun_msg)?
+    assert verify_fingerprint(view, stun_msg)
+    view.verify_integrity_sha1(stun_msg, sha1_key)?
+    view.verify_integrity_sha256(stun_msg, sha256_key)?
+
+    let tid: TransactionId = view.transaction_id()
+    let it: AttrIter = view.attrs()
+    let acc: u64 = 0u64
+    loop {
+        let .Some(raw) = it.next_valid(stun_msg) else { break }
+        let dec: AttrView = decode_attr_view(raw, stun_msg, tid)?
+        match dec {
+            .XorMappedAddress(a) => acc = acc + a.port.to_u64(),
+            .XorPeerAddress(a) => acc = acc + a.port.to_u64(),
+            .XorRelayedAddress(a) => acc = acc + a.port.to_u64(),
+            .Priority(p) => acc = acc + p.to_u64(),
+            .Lifetime(l) => acc = acc + l.to_u64(),
+            .ChannelNumber(c) => acc = acc + c.to_u64(),
+            .Username(sp) => acc = acc + sp.len,
+            .Software(sp) => acc = acc + sp.len,
+            .Data(sp) => acc = acc + sp.len,
+            .IceControlling(v) => acc = acc + (v & 0xFFFFu64),
+            .Fingerprint { crc32, .. } => acc = acc + crc32.to_u64(),
+            _ => acc = acc + 1u64,
+        }
+    }
+
+    let ch: ChannelDataView = ChannelDataView.parse_tcp(ch_frame)?
+    acc + ch.channel.to_u64() + ch.payload(ch_frame).len()
+}
+
+test "zero_alloc_proof_parse_attrs_xor_fingerprint_hmac_and_channel_data" {
+    let tid: TransactionId = TransactionId.from_u32s(0xA1B2_C3D4u32, 0xE5F6_0718u32, 0x293A_4B5Cu32)
+    let b: StunMessageBuilder = StunMessageBuilder.success_response(METHOD_ALLOCATE, tid)
+    b.add_xor_mapped_address(SocketAddr.v4(198u8, 51u8, 100u8, 42u8, 51820u16))?
+    b.add_xor_relayed_address(SocketAddr.v6_segments(
+        0x2001u16, 0x0DB8u16, 0xABCDu16, 0x1234u16,
+        0x0000u16, 0x0000u16, 0x0000u16, 0x0001u16,
+        60000u16,
+    ))?
+    b.add_xor_peer_address(SocketAddr.v4(203u8, 0u8, 113u8, 5u8, 4000u16))?
+    b.add_username("ice-user:realm")?
+    b.add_software("blood-stun-zero-alloc")?
+    b.add_priority(0x6E00_1EFFu32)?
+    b.add_lifetime(600u32)?
+    b.add_channel_number(0x4005u16)?
+    b.add_ice_controlling(0xCAFE_BABE_1234_5678u64)?
+    b.add_data([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])?
+    b.add_message_integrity("zero-alloc-key-1")?
+    b.add_message_integrity_sha256("zero-alloc-key-2")?
+    b.add_fingerprint()?
+
+    let stun_wire: Vec<u8> = b.into_vec()
+    let ch_wire: Vec<u8> = encode_channel_data(0x4042u16, [0xAAu8, 0xBBu8, 0xCCu8], true)?
+
+    // Runs inside `@budget(max_heap_allocs: 0)` — traps immediately if ANY heap allocation occurs!
+    let res: u64 = zero_alloc_parse_and_verify_kernel(
+        stun_wire.view_of(),
+        "zero-alloc-key-1",
+        "zero-alloc-key-2",
+        ch_wire.view_of(),
+    )?
+    assert res > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_long_term_key_verify(
+    msg: [u8],
+    user: [u8],
+    realm: [u8],
+    pass: [u8],
+) fails { StunError } {
+    let view: StunMessageView = StunMessageView.parse_verified(msg)?
+    view.verify_integrity_long_term_md5(msg, user, realm, pass)?
+    view.verify_integrity_long_term_sha256(msg, user, realm, pass)?
+}
+
+test "zero_alloc_proof_long_term_md5_and_sha256_credentials" {
+    let tid: TransactionId = TransactionId.from_u32s(0x1357_9BDFu32, 0x2468_ACE0u32, 0xFEDC_BA98u32)
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_CREATE_PERMISSION, tid)
+    b.add_username("turn-client")?
+    b.add_realm("turn.example.org")?
+    b.add_nonce("abc123def456")?
+    b.add_xor_peer_address(SocketAddr.v4(192u8, 0u8, 2u8, 99u8, 5004u16))?
+    b.add_message_integrity_long_term_md5("turn-client", "turn.example.org", "super-secret")?
+    b.add_message_integrity_long_term_sha256("turn-client", "turn.example.org", "super-secret")?
+    b.add_fingerprint()?
+    let wire: Vec<u8> = b.into_vec()
+
+    zero_alloc_long_term_key_verify(
+        wire.view_of(),
+        "turn-client",
+        "turn.example.org",
+        "super-secret",
+    )?
+}
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn tape_u16(mut t: std.Tape) -> u16 {
+    (tape_u8(mut t).to_u16() << 8u16) | tape_u8(mut t).to_u16()
+}
+
+priv fn tape_u32(mut t: std.Tape) -> u32 {
+    (tape_u16(mut t).to_u32() << 16u32) | tape_u16(mut t).to_u32()
+}
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    (tape_u32(mut t).to_u64() << 32u64) | tape_u32(mut t).to_u64()
+}
+
+priv fn tape_tid(mut t: std.Tape) -> TransactionId {
+    TransactionId.from_u32s(tape_u32(mut t), tape_u32(mut t), tape_u32(mut t))
+}
+
+priv fn tape_addr(mut t: std.Tape) -> SocketAddr {
+    let port: u16 = tape_u16(mut t)
+    if t.pick(2u64) == 0u64 {
+        SocketAddr.v4(tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), port)
+    } else {
+        let oct: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            oct[i] = tape_u8(mut t)
+            i += 1u64
+        }
+        SocketAddr.v6(oct, port)
+    }
+}
+
+test "property_tape_stun_turn_ice_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let classes: [MessageClass; 4] = [.Request, .Indication, .SuccessResponse, .ErrorResponse]
+    let methods: [MessageMethod; 7] = [
+        METHOD_BINDING,
+        METHOD_ALLOCATE,
+        METHOD_REFRESH,
+        METHOD_SEND,
+        METHOD_DATA,
+        METHOD_CREATE_PERMISSION,
+        METHOD_CHANNEL_BIND,
+    ]
+    let cls: MessageClass = classes[t.pick(4u64)]
+    let method: MessageMethod = methods[t.pick(7u64)]
+    let tid: TransactionId = tape_tid(mut t)
+    let xma: SocketAddr = tape_addr(mut t)
+    let peer: SocketAddr = tape_addr(mut t)
+    let prio: u32 = tape_u32(mut t)
+    let life: u32 = tape_u32(mut t)
+    let ch: u16 = (0x4000u64 + t.pick(0x4000u64)).to_u16()
+    let tie: u64 = tape_u64(mut t)
+    let use_cand: bool = t.pick(2u64) == 1u64
+    let sign_mode: u64 = t.pick(4u64)
+
+    let data_len: u64 = t.pick(37u64)
+    let payload: Vec<u8> = Vec.with_capacity<u8>(data_len)
+    let i: u64 = 0u64
+    while i < data_len {
+        payload.push(tape_u8(mut t))
+        i += 1u64
+    }
+
+    let b: StunMessageBuilder = StunMessageBuilder.new(MessageType.from_class_method(cls, method), tid)
+    b.add_xor_mapped_address(xma)?
+    b.add_xor_peer_address(peer)?
+    b.add_priority(prio)?
+    b.add_lifetime(life)?
+    b.add_channel_number(ch)?
+    b.add_ice_controlling(tie)?
+    if use_cand {
+        b.add_use_candidate()?
+    }
+    b.add_data(payload.view_of())?
+    if sign_mode == 1u64 {
+        b.add_message_integrity("prop-key")?
+    } else if sign_mode == 2u64 {
+        b.add_message_integrity_sha256("prop-key")?
+    } else if sign_mode == 3u64 {
+        b.add_message_integrity("prop-key")?
+        b.add_message_integrity_sha256("prop-key")?
+    }
+    b.add_fingerprint()?
+
+    let wire: [u8] = b.as_bytes()
+    assert (wire.len() & 3u64) == 0u64
+    assert is_stun(wire)
+    let msg: StunMessageView = StunMessageView.parse_verified(wire)?
+    assert msg.class() == cls
+    assert msg.method() == method
+    assert msg.transaction_id() == tid
+    assert verify_fingerprint(msg, wire)
+
+    if sign_mode == 1u64 || sign_mode == 3u64 {
+        msg.verify_integrity_sha1(wire, "prop-key")?
+    }
+    if sign_mode == 2u64 || sign_mode == 3u64 {
+        msg.verify_integrity_sha256(wire, "prop-key")?
+    }
+
+    let it: AttrIter = msg.attrs()
+    let got_xma: bool = false
+    let got_peer: bool = false
+    let got_prio: bool = false
+    let got_life: bool = false
+    let got_ch: bool = false
+    let got_tie: bool = false
+    let got_data: bool = false
+    let got_uc: bool = false
+    loop {
+        let .Some(raw) = it.next_valid(wire) else { break }
+        let dec: AttrView = decode_attr_view(raw, wire, tid)?
+        match dec {
+            .XorMappedAddress(a) => { assert a == xma; got_xma = true },
+            .XorPeerAddress(a) => { assert a == peer; got_peer = true },
+            .Priority(p) => { assert p == prio; got_prio = true },
+            .Lifetime(l) => { assert l == life; got_life = true },
+            .ChannelNumber(c) => { assert c == ch; got_ch = true },
+            .IceControlling(v) => { assert v == tie; got_tie = true },
+            .UseCandidate => got_uc = true,
+            .Data(sp) => { assert std.bytes.eq(sp.slice(wire), payload.view_of()); got_data = true },
+            _ => (),
+        }
+    }
+    assert got_xma && got_peer && got_prio && got_life && got_ch && got_tie && got_data
+    assert got_uc == use_cand
+}
+
+test "property_tape_channel_data_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ch: u16 = (0x4000u64 + t.pick(0x4000u64)).to_u16()
+    let tcp_pad: bool = t.pick(2u64) == 1u64
+    let n: u64 = t.pick(80u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(tape_u8(mut t))
+        i += 1u64
+    }
+    let frame: Vec<u8> = encode_channel_data(ch, buf.view_of(), tcp_pad)?
+    assert is_channel_data(frame.view_of())
+    let view: ChannelDataView = if tcp_pad {
+        assert (frame.len() & 3u64) == 0u64
+        ChannelDataView.parse_tcp(frame.view_of())?
+    } else {
+        ChannelDataView.parse(frame.view_of())?
+    }
+    assert view.channel == ch
+    assert std.bytes.eq(view.payload(frame.view_of()), buf.view_of())
+}
+
+test "fuzz_tape_arbitrary_bytes_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(128u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        raw.push(tape_u8(mut t))
+        i += 1u64
+    }
+    // Occasionally inject a valid STUN magic cookie to reach deep attribute/integrity paths
+    if n >= 20u64 && t.pick(2u64) == 1u64 {
+        raw[0u64] = raw[0u64] & 0x3Fu8
+        raw[3u64] = raw[3u64] & 0xFCu8
+        raw[4u64] = 0x21u8
+        raw[5u64] = 0x12u8
+        raw[6u64] = 0xA4u8
+        raw[7u64] = 0x42u8
+    }
+
+    let s: [u8] = raw.view_of()
+    let k: PacketKind = demux_packet(s)
+    assert k == .Stun || k == .ChannelData || k == .Other
+    let stun_flag: bool = is_stun(s)
+    let ch_flag: bool = is_channel_data(s)
+    assert !(stun_flag && ch_flag)
+
+    let ch_res: Result<ChannelDataView, StunError> = try ChannelDataView.parse(s)
+    let ch_tcp_res: Result<ChannelDataView, StunError> = try ChannelDataView.parse_tcp(s)
+    if ch_tcp_res is .Ok(_) {
+        assert ch_res is .Ok(_)
+    }
+
+    let msg_res: Result<StunMessageView, StunError> = try StunMessageView.parse(s)
+    match msg_res {
+        .Ok(view) => {
+            assert view.total_len.to_u64() <= s.len()
+            let _ = verify_fingerprint(view, s)
+            let mi1: Result<(), StunError> = try view.verify_integrity_sha1(s, "k")
+            let mi2: Result<(), StunError> = try view.verify_integrity_sha256(s, "k")
+            assert (mi1 is .Ok(_) || mi1 is .Err(_))
+            assert (mi2 is .Ok(_) || mi2 is .Err(_))
+            let it: AttrIter = view.attrs()
+            let tid: TransactionId = view.transaction_id()
+            loop {
+                let next_res: Result<Option<RawAttrView>, StunError> = try it.next(s)
+                match next_res {
+                    .Ok(.Some(attr)) => {
+                        let dec_res: Result<AttrView, StunError> = try decode_attr_view(attr, s, tid)
+                        assert (dec_res is .Ok(_) || dec_res is .Err(_))
+                    },
+                    .Ok(.None) => break,
+                    .Err(_) => break,
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+}

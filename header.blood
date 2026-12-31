@@ -1,0 +1,761 @@
+/// STUN / TURN / ICE message framing, 20-byte header codec, TURN ChannelData framing
+/// (RFC 5766 §11.4 / §11.5), demultiplexing helpers, and zero-allocation `StunMessageView`.
+namespace stun_turn_wire
+
+/// Fixed STUN message header size in bytes (RFC 5389 §6).
+pub const HEADER_LEN: u64 = 20u64
+
+/// Fixed STUN magic cookie in network byte order (`0x2112A442`, RFC 5389 §6).
+pub const MAGIC_COOKIE: u32 = 0x2112_A442u32
+
+/// Upper 16 bits of `MAGIC_COOKIE`, used to XOR ports in `XOR-*-ADDRESS` attributes.
+pub const MAGIC_COOKIE_HI: u16 = 0x2112u16
+
+/// Fixed TURN `ChannelData` header size in bytes (RFC 5766 §11.4).
+pub const CHANNEL_DATA_HEADER_LEN: u64 = 4u64
+
+/// Inclusive minimum valid TURN channel number (`0x4000`, RFC 5766 §11).
+pub const CHANNEL_MIN: u16 = 0x4000u16
+
+/// Inclusive maximum valid TURN channel number (`0x7FFF`, RFC 5766 §11).
+pub const CHANNEL_MAX: u16 = 0x7FFFu16
+
+/// Maximum allowed STUN body length in bytes (largest 4-byte multiple fitting in `u16`).
+pub const MAX_BODY_LEN: u64 = 65532u64
+
+/// Round `n` up to the next multiple of 4 bytes (STUN attribute and TCP ChannelData padding).
+@inline(always)
+@overflow(wrap)
+pub fn pad4(n: u64) -> u64 {
+    (n + 3u64) & ~3u64
+}
+
+// ---------------------------------------------------------------------------
+// MessageClass (2-bit class encoded in bits C1=bit 8 and C0=bit 4)
+// ---------------------------------------------------------------------------
+
+/// STUN message class (RFC 5389 §6).
+@derive(Copy, Eq, Hash, Show)
+pub enum MessageClass {
+    /// Request (`C1=0, C0=0`).
+    Request
+    /// Indication (`C1=0, C0=1`).
+    Indication
+    /// Success Response (`C1=1, C0=0`).
+    SuccessResponse
+    /// Error Response (`C1=1, C0=1`).
+    ErrorResponse
+}
+
+/// Convert `MessageClass` to its 2-bit discriminant (`0..=3`).
+@inline(always)
+pub fn MessageClass.to_u8(c: MessageClass) -> u8 {
+    match c {
+        .Request => 0u8,
+        .Indication => 1u8,
+        .SuccessResponse => 2u8,
+        .ErrorResponse => 3u8,
+    }
+}
+
+/// Convert `MessageClass` to its pre-positioned wire bits (`C1` at bit 8, `C0` at bit 4).
+@inline(always)
+pub fn MessageClass.to_wire_bits(c: MessageClass) -> u16 {
+    match c {
+        .Request => 0x0000u16,
+        .Indication => 0x0010u16,
+        .SuccessResponse => 0x0100u16,
+        .ErrorResponse => 0x0110u16,
+    }
+}
+
+/// True iff this class is either `SuccessResponse` or `ErrorResponse`.
+@inline(always)
+pub fn MessageClass.is_response(c: MessageClass) -> bool {
+    c is .SuccessResponse | .ErrorResponse
+}
+
+// ---------------------------------------------------------------------------
+// MessageMethod (12-bit method: M11..M0)
+// ---------------------------------------------------------------------------
+
+/// 12-bit STUN / TURN method identifier (`0x000..=0xFFF`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct MessageMethod {
+    pub raw: u16
+}
+
+/// STUN Binding method (`0x001`, RFC 5389).
+pub const METHOD_BINDING: MessageMethod = MessageMethod { raw: 0x001u16 }
+/// TURN Allocate method (`0x003`, RFC 5766).
+pub const METHOD_ALLOCATE: MessageMethod = MessageMethod { raw: 0x003u16 }
+/// TURN Refresh method (`0x004`, RFC 5766).
+pub const METHOD_REFRESH: MessageMethod = MessageMethod { raw: 0x004u16 }
+/// TURN Send indication method (`0x006`, RFC 5766).
+pub const METHOD_SEND: MessageMethod = MessageMethod { raw: 0x006u16 }
+/// TURN Data indication method (`0x007`, RFC 5766).
+pub const METHOD_DATA: MessageMethod = MessageMethod { raw: 0x007u16 }
+/// TURN CreatePermission method (`0x008`, RFC 5766).
+pub const METHOD_CREATE_PERMISSION: MessageMethod = MessageMethod { raw: 0x008u16 }
+/// TURN ChannelBind method (`0x009`, RFC 5766).
+pub const METHOD_CHANNEL_BIND: MessageMethod = MessageMethod { raw: 0x009u16 }
+/// TURN TCP Connect method (`0x00A`, RFC 6062).
+pub const METHOD_CONNECT: MessageMethod = MessageMethod { raw: 0x00Au16 }
+/// TURN TCP ConnectionBind method (`0x00B`, RFC 6062).
+pub const METHOD_CONNECTION_BIND: MessageMethod = MessageMethod { raw: 0x00Bu16 }
+/// TURN TCP ConnectionAttempt indication method (`0x00C`, RFC 6062).
+pub const METHOD_CONNECTION_ATTEMPT: MessageMethod = MessageMethod { raw: 0x00Cu16 }
+
+/// Construct a validated 12-bit `MessageMethod` (`0x000..=0xFFF`).
+@inline(always)
+pub fn MessageMethod.new(raw: u16) -> MessageMethod fails { StunError } {
+    if raw > 0x0FFFu16 {
+        fail .InvalidMethod { raw }
+    }
+    MessageMethod { raw }
+}
+
+/// Human-readable canonical name for standard STUN/TURN methods.
+pub fn MessageMethod.name(m: MessageMethod) -> str {
+    match m.raw {
+        0x001u16 => "Binding",
+        0x003u16 => "Allocate",
+        0x004u16 => "Refresh",
+        0x006u16 => "Send",
+        0x007u16 => "Data",
+        0x008u16 => "CreatePermission",
+        0x009u16 => "ChannelBind",
+        0x00Au16 => "Connect",
+        0x00Bu16 => "ConnectionBind",
+        0x00Cu16 => "ConnectionAttempt",
+        _ => "Unknown",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MessageType (14-bit encoded STUN message type with top 2 bits == 0b00)
+// ---------------------------------------------------------------------------
+
+/// Encoded 16-bit STUN Message Type (`00 | M11..M7 | C1 | M6..M4 | C0 | M3..M0`).
+@derive(Copy, Eq, Hash, Show)
+pub struct MessageType {
+    pub raw: u16
+}
+
+/// Encode a `(MessageClass, MessageMethod)` pair into its RFC 5389 §6 wire representation.
+@inline(always)
+@overflow(wrap)
+pub fn MessageType.from_class_method(class: MessageClass, method: MessageMethod) -> MessageType {
+    let m: u16 = method.raw & 0x0FFFu16
+    let m_bits: u16 = (m & 0x000Fu16) | ((m & 0x0070u16) << 1u16) | ((m & 0x0F80u16) << 2u16)
+    MessageType { raw: class.to_wire_bits() | m_bits }
+}
+
+/// Decode a raw big-endian `u16` into a `MessageType`, rejecting non-zero top two bits.
+@inline(always)
+pub fn MessageType.from_u16(raw: u16) -> MessageType fails { StunError } {
+    if (raw & 0xC000u16) != 0u16 {
+        fail .NotStun
+    }
+    MessageType { raw }
+}
+
+/// Extract the `MessageClass` from `t` (bits `C1` = bit 8, `C0` = bit 4).
+@inline(always)
+@overflow(wrap)
+pub fn MessageType.class(t: MessageType) -> MessageClass {
+    let bits: u16 = ((t.raw & 0x0010u16) >> 4u16) | ((t.raw & 0x0100u16) >> 7u16)
+    match bits {
+        0u16 => .Request,
+        1u16 => .Indication,
+        2u16 => .SuccessResponse,
+        _ => .ErrorResponse,
+    }
+}
+
+/// Extract the 12-bit `MessageMethod` from `t` (`M11..M7 | M6..M4 | M3..M0`).
+@inline(always)
+@overflow(wrap)
+pub fn MessageType.method(t: MessageType) -> MessageMethod {
+    let m: u16 = (t.raw & 0x000Fu16) | ((t.raw & 0x00E0u16) >> 1u16) | ((t.raw & 0x3E00u16) >> 2u16)
+    MessageMethod { raw: m }
+}
+
+/// Convenience check: `t.class() == class`.
+@inline(always)
+pub fn MessageType.has_class(t: MessageType, class: MessageClass) -> bool {
+    t.class() == class
+}
+
+/// Convenience check: `t.method() == method`.
+@inline(always)
+pub fn MessageType.has_method(t: MessageType, method: MessageMethod) -> bool {
+    t.method() == method
+}
+
+// ---------------------------------------------------------------------------
+// TransactionId (96-bit transaction identifier)
+// ---------------------------------------------------------------------------
+
+/// 96-bit (12-byte) STUN transaction identifier (RFC 5389 §6).
+@derive(Copy, Eq, Hash, Show)
+pub struct TransactionId {
+    pub bytes: [u8; 12]
+}
+
+/// All-zero transaction identifier.
+@inline(always)
+pub fn TransactionId.zero() -> TransactionId {
+    TransactionId { bytes: [0u8; 12] }
+}
+
+/// Construct a `TransactionId` from a 12-byte array.
+@inline(always)
+pub fn TransactionId.from_bytes(bytes: [u8; 12]) -> TransactionId {
+    TransactionId { bytes }
+}
+
+/// Construct a `TransactionId` from three big-endian 32-bit words.
+@inline(always)
+pub fn TransactionId.from_u32s(w0: u32, w1: u32, w2: u32) -> TransactionId {
+    let out: [u8; 12] = [0u8; 12]
+    std.bytes.store_u32_be_slice(mut out, 0u64, w0)
+    std.bytes.store_u32_be_slice(mut out, 4u64, w1)
+    std.bytes.store_u32_be_slice(mut out, 8u64, w2)
+    TransactionId { bytes: out }
+}
+
+/// Read a 12-byte `TransactionId` starting at byte offset `at` in `src`.
+@inline
+pub fn TransactionId.from_slice(src: [u8], at: u64) -> TransactionId fails { StunError } {
+    if at > src.len() || src.len() - at < 12u64 {
+        fail .Truncated { expected: at + 12u64, actual: src.len() }
+    }
+    TransactionId {
+        bytes: [
+            src[at],
+            src[at + 1u64],
+            src[at + 2u64],
+            src[at + 3u64],
+            src[at + 4u64],
+            src[at + 5u64],
+            src[at + 6u64],
+            src[at + 7u64],
+            src[at + 8u64],
+            src[at + 9u64],
+            src[at + 10u64],
+            src[at + 11u64],
+        ],
+    }
+}
+
+/// Extract the three big-endian 32-bit words of `t`.
+@inline(always)
+pub fn TransactionId.to_u32s(t: TransactionId) -> (u32, u32, u32) {
+    (
+        std.bytes.load_u32_be(t.bytes, 0u64),
+        std.bytes.load_u32_be(t.bytes, 4u64),
+        std.bytes.load_u32_be(t.bytes, 8u64),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// MessageHeader (20 bytes)
+// ---------------------------------------------------------------------------
+
+/// Decoded 20-byte STUN message header (RFC 5389 §6).
+@derive(Copy, Eq, Show)
+pub struct MessageHeader {
+    pub msg_type: MessageType
+    pub length: u16
+    pub cookie: u32
+    pub transaction_id: TransactionId
+}
+
+/// Parse and validate a 20-byte STUN message header (zero heap allocations).
+/// Rejects non-STUN prefixes early (top two bits != `0b00` or mismatched magic cookie bytes)
+/// before reporting `Truncated`.
+@inline
+pub fn MessageHeader.parse(data: [u8]) -> MessageHeader fails { StunError } {
+    let n: u64 = data.len()
+    if n < HEADER_LEN {
+        if n >= 1u64 && (data[0u64] & 0xC0u8) != 0u8 {
+            fail .NotStun
+        }
+        if n >= 5u64 && data[4u64] != 0x21u8 { fail .NotStun }
+        if n >= 6u64 && data[5u64] != 0x12u8 { fail .NotStun }
+        if n >= 7u64 && data[6u64] != 0xA4u8 { fail .NotStun }
+        if n >= 8u64 && data[7u64] != 0x42u8 { fail .NotStun }
+        fail .Truncated { expected: HEADER_LEN, actual: n }
+    }
+
+    let raw_type: u16 = std.bytes.load_u16_be(data, 0u64)
+    let msg_type: MessageType = MessageType.from_u16(raw_type)?
+    let length: u16 = std.bytes.load_u16_be(data, 2u64)
+    let cookie: u32 = std.bytes.load_u32_be(data, 4u64)
+    if cookie != MAGIC_COOKIE {
+        fail .NotStun
+    }
+    if (length & 3u16) != 0u16 {
+        fail .UnalignedLength { length }
+    }
+    let tid: TransactionId = TransactionId {
+        bytes: [
+            data[8u64], data[9u64], data[10u64], data[11u64],
+            data[12u64], data[13u64], data[14u64], data[15u64],
+            data[16u64], data[17u64], data[18u64], data[19u64],
+        ],
+    }
+    MessageHeader {
+        msg_type,
+        length,
+        cookie,
+        transaction_id: tid,
+    }
+}
+
+/// Total wire length of the STUN message (`20 + header.length`).
+@inline(always)
+pub fn MessageHeader.total_len(h: MessageHeader) -> u64 {
+    HEADER_LEN + h.length.to_u64()
+}
+
+/// Write a 20-byte STUN message header into `dst[0..20]`.
+pub fn MessageHeader.write_into(h: MessageHeader, mut dst: [u8]) fails { StunError } {
+    if dst.len() < HEADER_LEN {
+        fail .BufferTooSmall { expected: HEADER_LEN, actual: dst.len() }
+    }
+    std.bytes.store_u16_be_slice(mut dst, 0u64, h.msg_type.raw)
+    std.bytes.store_u16_be_slice(mut dst, 2u64, h.length)
+    std.bytes.store_u32_be_slice(mut dst, 4u64, h.cookie)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        dst[8u64 + i] = h.transaction_id.bytes[i]
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packet Demultiplexing (RFC 5764 §5.1.2 / RFC 5766 §11.4 / RFC 7983)
+// ---------------------------------------------------------------------------
+
+/// Demultiplexed packet classification for a shared STUN / TURN socket.
+@derive(Copy, Eq, Show)
+pub enum PacketKind {
+    /// STUN / TURN control message (top two bits `0b00`, valid magic cookie, 4B-aligned length).
+    Stun
+    /// TURN `ChannelData` message (channel number in `0x4000..=0x7FFF`).
+    ChannelData
+    /// Non-STUN / non-ChannelData payload (e.g., DTLS, RTP, RTCP, or malformed packet).
+    Other
+}
+
+/// Fast zero-allocation predicate: returns `true` iff `data` starts with a valid 20-byte STUN header.
+@inline(always)
+pub fn is_stun(data: [u8]) -> bool {
+    if data.len() < HEADER_LEN {
+        return false
+    }
+    if (data[0u64] & 0xC0u8) != 0u8 {
+        return false
+    }
+    let length: u16 = std.bytes.load_u16_be(data, 2u64)
+    if (length & 3u16) != 0u16 {
+        return false
+    }
+    std.bytes.load_u32_be(data, 4u64) == MAGIC_COOKIE
+}
+
+/// Fast zero-allocation predicate: returns `true` iff `data` begins with a TURN `ChannelData`
+/// header (4+ bytes, channel number in `0x4000..=0x7FFF`, top two bits `0b01`).
+@inline(always)
+pub fn is_channel_data(data: [u8]) -> bool {
+    if data.len() < CHANNEL_DATA_HEADER_LEN {
+        return false
+    }
+    let ch: u16 = std.bytes.load_u16_be(data, 0u64)
+    ch >= CHANNEL_MIN && ch <= CHANNEL_MAX
+}
+
+/// Classify a datagram or stream prefix as `Stun`, `ChannelData`, or `Other`.
+@inline(always)
+pub fn demux_packet(data: [u8]) -> PacketKind {
+    if is_stun(data) {
+        .Stun
+    } else if is_channel_data(data) {
+        .ChannelData
+    } else {
+        .Other
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TURN ChannelData Framing (RFC 5766 §11.4 & §11.5)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a TURN `ChannelData` message (RFC 5766 §11.4).
+@derive(Copy, Eq, Show)
+pub struct ChannelDataView {
+    pub channel: u16
+    pub length: u16
+    pub wire_len_udp: u64
+    pub wire_len_tcp: u64
+}
+
+/// Parse a TURN `ChannelData` frame over UDP (no trailing 4-byte alignment padding required).
+@inline
+pub fn ChannelDataView.parse(data: [u8]) -> ChannelDataView fails { StunError } {
+    if data.len() < CHANNEL_DATA_HEADER_LEN {
+        fail .Truncated { expected: CHANNEL_DATA_HEADER_LEN, actual: data.len() }
+    }
+    let channel: u16 = std.bytes.load_u16_be(data, 0u64)
+    if channel < CHANNEL_MIN || channel > CHANNEL_MAX {
+        fail .InvalidChannelNumber { channel }
+    }
+    let length: u16 = std.bytes.load_u16_be(data, 2u64)
+    let wire_udp: u64 = CHANNEL_DATA_HEADER_LEN + length.to_u64()
+    if data.len() < wire_udp {
+        fail .Truncated { expected: wire_udp, actual: data.len() }
+    }
+    ChannelDataView {
+        channel,
+        length,
+        wire_len_udp: wire_udp,
+        wire_len_tcp: CHANNEL_DATA_HEADER_LEN + pad4(length.to_u64()),
+    }
+}
+
+/// Parse a TURN `ChannelData` frame over TCP/TLS (RFC 5766 §11.5: payload is padded to 4 bytes).
+@inline
+pub fn ChannelDataView.parse_tcp(data: [u8]) -> ChannelDataView fails { StunError } {
+    let view: ChannelDataView = ChannelDataView.parse(data)?
+    if data.len() < view.wire_len_tcp {
+        fail .Truncated { expected: view.wire_len_tcp, actual: data.len() }
+    }
+    view
+}
+
+/// Borrow the application payload slice from `src` for a parsed `ChannelDataView`.
+@inline(always)
+pub fn ChannelDataView.payload(v: ChannelDataView, src: [u8]) -> [u8] {
+    src[CHANNEL_DATA_HEADER_LEN..v.wire_len_udp]
+}
+
+/// Append a TURN `ChannelData` frame into `dst`. When `tcp_pad` is `true`, appends `0..3` zero
+/// padding bytes to align the frame length to a 4-byte boundary (RFC 5766 §11.5).
+pub fn write_channel_data(
+    mut dst: std.bytes.Bytes,
+    channel: u16,
+    payload: [u8],
+    tcp_pad: bool,
+) fails { StunError } {
+    if channel < CHANNEL_MIN || channel > CHANNEL_MAX {
+        fail .InvalidChannelNumber { channel }
+    }
+    let plen: u64 = payload.len()
+    if plen > 65535u64 {
+        fail .MessageTooLarge { size: plen }
+    }
+    dst.push_u16_be(channel)
+    dst.push_u16_be(plen.to_u16())
+    dst.push_bytes(payload)
+    if tcp_pad {
+        let pad: u64 = pad4(plen) - plen
+        let i: u64 = 0u64
+        while i < pad {
+            dst.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+/// Encode a TURN `ChannelData` frame into a newly allocated `Vec<u8>`.
+pub fn encode_channel_data(channel: u16, payload: [u8], tcp_pad: bool) -> Vec<u8> fails { StunError } {
+    let cap: u64 = CHANNEL_DATA_HEADER_LEN + if tcp_pad { pad4(payload.len()) } else { payload.len() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    write_channel_data(mut b, channel, payload, tcp_pad)?
+    b.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// StunMessageView (zero-allocation validated message view)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of a validated STUN / TURN / ICE message.
+///
+/// Stores the parsed 20-byte header and byte offsets of the attribute region and any
+/// integrity/fingerprint attributes without copying or heap-allocating.
+@derive(Copy, Eq, Show)
+pub struct StunMessageView {
+    pub header: MessageHeader
+    pub total_len: u32
+    pub attrs_end: u32
+    pub integrity_offset: u32
+    pub integrity_sha256_offset: u32
+    pub fingerprint_offset: u32
+    pub integrity_sha256_padded_len: u16
+}
+
+/// Parse and structurally validate a STUN message (header + all attribute TLV framing + padding
+/// bounds) in a single zero-allocation pass. Does not automatically verify `FINGERPRINT` or
+/// `MESSAGE-INTEGRITY`; call `verify_fingerprint` / `verify_integrity_*` or
+/// `StunMessageView.parse_verified` for that.
+pub fn StunMessageView.parse(data: [u8]) -> StunMessageView fails { StunError } {
+    let header: MessageHeader = MessageHeader.parse(data)?
+    let total_len: u64 = header.total_len()
+    if data.len() < total_len {
+        fail .Truncated { expected: total_len, actual: data.len() }
+    }
+
+    let pos: u64 = HEADER_LEN
+    let attrs_end: u64 = total_len
+    let mi_off: u64 = 0u64
+    let mi256_off: u64 = 0u64
+    let mi256_padded: u64 = 0u64
+    let fp_off: u64 = 0u64
+    let seen_ending: bool = false
+
+    while pos < total_len {
+        if total_len - pos < 4u64 {
+            fail .Truncated { expected: pos + 4u64, actual: total_len }
+        }
+        let atype: u16 = std.bytes.load_u16_be(data, pos)
+        let alen: u16 = std.bytes.load_u16_be(data, pos + 2u64)
+        let padded: u64 = 4u64 + pad4(alen.to_u64())
+        if total_len - pos < padded {
+            fail .Truncated { expected: pos + padded, actual: total_len }
+        }
+
+        if seen_ending {
+            // Per RFC 5389 §15.4/§15.5 and RFC 8489 §14.6:
+            // - Nothing valid may follow FINGERPRINT (stop ignoring trailing attrs).
+            // - After MESSAGE-INTEGRITY, only MESSAGE-INTEGRITY-SHA256 or FINGERPRINT may follow.
+            // - After MESSAGE-INTEGRITY-SHA256, only FINGERPRINT may follow.
+            if fp_off != 0u64 {
+                attrs_end = pos
+                break
+            } else if atype == ATTR_FINGERPRINT {
+                fp_off = pos
+            } else if atype == ATTR_MESSAGE_INTEGRITY_SHA256 && mi256_off == 0u64 {
+                mi256_off = pos
+                mi256_padded = padded
+            } else {
+                attrs_end = pos
+                break
+            }
+        } else if atype == ATTR_MESSAGE_INTEGRITY {
+            mi_off = pos
+            seen_ending = true
+        } else if atype == ATTR_MESSAGE_INTEGRITY_SHA256 {
+            mi256_off = pos
+            mi256_padded = padded
+            seen_ending = true
+        } else if atype == ATTR_FINGERPRINT {
+            fp_off = pos
+            seen_ending = true
+        }
+
+        pos += padded
+    }
+
+    StunMessageView {
+        header,
+        total_len: total_len.to_u32(),
+        attrs_end: attrs_end.to_u32(),
+        integrity_offset: mi_off.to_u32(),
+        integrity_sha256_offset: mi256_off.to_u32(),
+        fingerprint_offset: fp_off.to_u32(),
+        integrity_sha256_padded_len: mi256_padded.to_u16(),
+    }
+}
+
+/// Parse a STUN message AND verify its `FINGERPRINT` CRC-32 whenever a `FINGERPRINT` attribute
+/// is present (matching RFC 5389 §15.5 and `stun-types::Message::from_bytes`), with zero heap
+/// allocations.
+pub fn StunMessageView.parse_verified(data: [u8]) -> StunMessageView fails { StunError } {
+    let view: StunMessageView = StunMessageView.parse(data)?
+    if view.fingerprint_offset != 0u32 {
+        view.check_fingerprint(data)?
+    }
+    view
+}
+
+/// Return a zero-allocation `AttrIter` over all logical attributes of `v`.
+@inline(always)
+pub fn StunMessageView.attrs(v: StunMessageView) -> AttrIter {
+    AttrIter { pos: HEADER_LEN, end: v.attrs_end.to_u64() }
+}
+
+/// Return the message class from `v.header`.
+@inline(always)
+pub fn StunMessageView.class(v: StunMessageView) -> MessageClass {
+    v.header.msg_type.class()
+}
+
+/// Return the 12-bit method from `v.header`.
+@inline(always)
+pub fn StunMessageView.method(v: StunMessageView) -> MessageMethod {
+    v.header.msg_type.method()
+}
+
+/// Return the 96-bit transaction ID from `v.header`.
+@inline(always)
+pub fn StunMessageView.transaction_id(v: StunMessageView) -> TransactionId {
+    v.header.transaction_id
+}
+
+/// True iff the parsed message contains a `FINGERPRINT` attribute.
+@inline(always)
+pub fn StunMessageView.has_fingerprint(v: StunMessageView) -> bool {
+    v.fingerprint_offset != 0u32
+}
+
+/// True iff the parsed message contains a `MESSAGE-INTEGRITY` (SHA-1) attribute.
+@inline(always)
+pub fn StunMessageView.has_integrity_sha1(v: StunMessageView) -> bool {
+    v.integrity_offset != 0u32
+}
+
+/// True iff the parsed message contains a `MESSAGE-INTEGRITY-SHA256` attribute.
+@inline(always)
+pub fn StunMessageView.has_integrity_sha256(v: StunMessageView) -> bool {
+    v.integrity_sha256_offset != 0u32
+}
+
+/// Verify the `FINGERPRINT` attribute of `v` against `data`, returning the un-XORed CRC-32 value
+/// on success or failing with `MissingAttribute` / `InvalidAttributeLength` / `FingerprintMismatch`
+/// (zero heap allocations).
+@inline
+pub fn StunMessageView.check_fingerprint(v: StunMessageView, data: [u8]) -> u32 fails { StunError } {
+    if v.fingerprint_offset == 0u32 {
+        fail .MissingAttribute { attr_type: ATTR_FINGERPRINT }
+    }
+    let fp_off: u64 = v.fingerprint_offset.to_u64()
+    let alen: u16 = std.bytes.load_u16_be(data, fp_off + 2u64)
+    if alen != 4u16 {
+        fail .InvalidAttributeLength { attr_type: ATTR_FINGERPRINT, expected: 4u16, actual: alen }
+    }
+    let wire_fp: u32 = std.bytes.load_u32_be(data, fp_off + 4u64)
+    let expected_crc: u32 = wire_fp ^ FINGERPRINT_XOR
+    let actual_crc: u32 = stun_fingerprint_crc_at(data, fp_off)
+    if actual_crc != expected_crc {
+        fail .FingerprintMismatch { expected: wire_fp, actual: actual_crc ^ FINGERPRINT_XOR }
+    }
+    actual_crc
+}
+
+/// Verify `FINGERPRINT` if present (returns `true` if valid, `false` if mismatched or missing).
+/// Zero heap allocations.
+@inline
+pub fn verify_fingerprint(v: StunMessageView, data: [u8]) -> bool {
+    if v.fingerprint_offset == 0u32 {
+        return false
+    }
+    let fp_off: u64 = v.fingerprint_offset.to_u64()
+    let alen: u16 = std.bytes.load_u16_be(data, fp_off + 2u64)
+    if alen != 4u16 {
+        return false
+    }
+    let wire_fp: u32 = std.bytes.load_u32_be(data, fp_off + 4u64)
+    let actual_crc: u32 = stun_fingerprint_crc_at(data, fp_off)
+    (actual_crc ^ FINGERPRINT_XOR) == wire_fp
+}
+
+/// Verify `MESSAGE-INTEGRITY` (RFC 5389 §15.4 HMAC-SHA1) using a raw key (short-term password
+/// bytes or 16-byte MD5 long-term key). Zero heap allocations; constant-time comparison.
+pub fn StunMessageView.verify_integrity_sha1(
+    v: StunMessageView,
+    data: [u8],
+    key: [u8],
+) fails { StunError } {
+    if v.integrity_offset == 0u32 {
+        fail .MissingAttribute { attr_type: ATTR_MESSAGE_INTEGRITY }
+    }
+    let mi_off: u64 = v.integrity_offset.to_u64()
+    let alen: u16 = std.bytes.load_u16_be(data, mi_off + 2u64)
+    if alen != 20u16 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_MESSAGE_INTEGRITY,
+            expected: 20u16,
+            actual: alen,
+        }
+    }
+    let expected: [u8] = data[mi_off + 4u64..mi_off + 24u64]
+    let computed: [u8; 20] = stun_integrity_sha1_at(data, mi_off, key)
+    if !ct_eq(computed, expected) {
+        fail .IntegrityMismatch
+    }
+}
+
+/// Verify `MESSAGE-INTEGRITY` (HMAC-SHA1) with RFC 5389 long-term credentials
+/// (`MD5(username ":" realm ":" password)`). Zero heap allocations.
+pub fn StunMessageView.verify_integrity_long_term_md5(
+    v: StunMessageView,
+    data: [u8],
+    username: [u8],
+    realm: [u8],
+    password: [u8],
+) fails { StunError } {
+    let key: [u8; 16] = long_term_key_md5(username, realm, password)
+    v.verify_integrity_sha1(data, key)?
+}
+
+/// Verify `MESSAGE-INTEGRITY-SHA256` (RFC 8489 §14.6 HMAC-SHA256, supporting 16..=32 byte
+/// truncated digests that are multiples of 4 bytes) using a raw key (short-term password bytes
+/// or 32-byte SHA-256 long-term key). Zero heap allocations; constant-time comparison.
+pub fn StunMessageView.verify_integrity_sha256(
+    v: StunMessageView,
+    data: [u8],
+    key: [u8],
+) fails { StunError } {
+    if v.integrity_sha256_offset == 0u32 {
+        fail .MissingAttribute { attr_type: ATTR_MESSAGE_INTEGRITY_SHA256 }
+    }
+    let mi_off: u64 = v.integrity_sha256_offset.to_u64()
+    let alen: u16 = std.bytes.load_u16_be(data, mi_off + 2u64)
+    if alen < 16u16 || alen > 32u16 || (alen & 3u16) != 0u16 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_MESSAGE_INTEGRITY_SHA256,
+            expected: 32u16,
+            actual: alen,
+        }
+    }
+    let expected: [u8] = data[mi_off + 4u64..mi_off + 4u64 + alen.to_u64()]
+    let computed: [u8; 32] = stun_integrity_sha256_at(
+        data,
+        mi_off,
+        v.integrity_sha256_padded_len.to_u64(),
+        key,
+    )
+    if !ct_eq(computed[0u64..alen.to_u64()], expected) {
+        fail .IntegrityMismatch
+    }
+}
+
+/// Verify `MESSAGE-INTEGRITY-SHA256` with RFC 8489 long-term credentials
+/// (`SHA-256(username ":" realm ":" password)`). Zero heap allocations.
+pub fn StunMessageView.verify_integrity_long_term_sha256(
+    v: StunMessageView,
+    data: [u8],
+    username: [u8],
+    realm: [u8],
+    password: [u8],
+) fails { StunError } {
+    let key: [u8; 32] = long_term_key_sha256(username, realm, password)
+    v.verify_integrity_sha256(data, key)?
+}
+
+/// Find the first raw attribute matching `attr_type` in `v` (zero heap allocations).
+pub fn StunMessageView.find_attr(
+    v: StunMessageView,
+    data: [u8],
+    attr_type: u16,
+) -> Option<RawAttrView> {
+    let it: AttrIter = v.attrs()
+    loop {
+        let .Some(raw) = it.next_valid(data) else { return .None }
+        if raw.attr_type == attr_type {
+            return .Some(raw)
+        }
+    }
+}

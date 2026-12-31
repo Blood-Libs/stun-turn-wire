@@ -1,0 +1,43 @@
+/// Zero-allocation error taxonomy for STUN (RFC 5389 / RFC 8489),
+/// TURN (RFC 5766 / RFC 8656), and ICE (RFC 8445) wire codecs.
+///
+/// All error variants are `@derive(Copy, Eq, Show)` so zero-allocation parsers
+/// and `@budget(max_heap_allocs: 0)` proofs remain allocation-free on failure paths.
+namespace stun_turn_wire
+
+/// Recoverable wire parsing, validation, integrity, and encoding failures.
+@derive(Copy, Eq, Show)
+pub enum StunError {
+    /// Input does not match STUN framing (top two bits non-zero or invalid magic cookie).
+    NotStun
+    /// Input ended before the required number of bytes were available.
+    Truncated { pub expected: u64, pub actual: u64 }
+    /// STUN message length field was not a multiple of 4 bytes (RFC 5389 §6).
+    UnalignedLength { pub length: u16 }
+    /// TURN ChannelData or CHANNEL-NUMBER value outside valid range `0x4000..=0x7FFF`.
+    InvalidChannelNumber { pub channel: u16 }
+    /// STUN 12-bit method value exceeded `0x0FFF`.
+    InvalidMethod { pub raw: u16 }
+    /// Address family byte was neither IPv4 (`0x01`) nor IPv6 (`0x02`).
+    InvalidAddressFamily { pub family: u8 }
+    /// Attribute value length did not match its specification constraint.
+    InvalidAttributeLength { pub attr_type: u16, pub expected: u16, pub actual: u16 }
+    /// Attribute payload failed structural or semantic validation.
+    InvalidAttributeData { pub attr_type: u16 }
+    /// ERROR-CODE class (`3..=6`) or number (`0..=99`) was out of range.
+    InvalidErrorCode { pub class: u8, pub number: u8 }
+    /// UTF-8 attribute value contained ill-formed UTF-8 starting at byte `at`.
+    InvalidUtf8 { pub at: u64 }
+    /// Requested attribute was not present in the message.
+    MissingAttribute { pub attr_type: u16 }
+    /// FINGERPRINT attribute CRC-32 XOR value did not match computed value.
+    FingerprintMismatch { pub expected: u32, pub actual: u32 }
+    /// MESSAGE-INTEGRITY or MESSAGE-INTEGRITY-SHA256 HMAC verification failed.
+    IntegrityMismatch
+    /// Attempted to append an attribute in an invalid order (e.g., after FINGERPRINT or MESSAGE-INTEGRITY).
+    AttributeOrder { pub attr_type: u16 }
+    /// Resulting STUN message body would exceed the 16-bit wire length limit (`65532` bytes).
+    MessageTooLarge { pub size: u64 }
+    /// Caller-supplied destination buffer was too small for the encoded wire bytes.
+    BufferTooSmall { pub expected: u64, pub actual: u64 }
+}

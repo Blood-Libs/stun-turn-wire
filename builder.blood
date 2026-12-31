@@ -1,0 +1,718 @@
+/// Single-pass reusable STUN / TURN / ICE message builder (`StunMessageBuilder`)
+/// with automatic 4-byte attribute padding, RFC 5389 / RFC 8489 attribute-ordering
+/// enforcement, and automatic `MESSAGE-INTEGRITY` (HMAC-SHA1), `MESSAGE-INTEGRITY-SHA256`
+/// (HMAC-SHA256), and `FINGERPRINT` (CRC-32 IEEE ^ `0x5354554E`) signing with exact
+/// `header.length` adjustment.
+namespace stun_turn_wire
+
+/// Reusable builder for STUN / TURN / ICE wire messages over a single `std.bytes.Bytes` buffer.
+pub struct StunMessageBuilder {
+    priv buf: std.bytes.Bytes
+    priv tid: TransactionId
+    priv has_integrity_sha1: bool
+    priv has_integrity_sha256: bool
+    priv has_fingerprint: bool
+}
+
+priv fn init_header(mut buf: std.bytes.Bytes, msg_type: MessageType, tid: TransactionId) {
+    buf.clear()
+    buf.push_u16_be(msg_type.raw)
+    buf.push_u16_be(0u16)
+    buf.push_u32_be(MAGIC_COOKIE)
+    buf.push_bytes(tid.bytes)
+}
+
+/// Create a new `StunMessageBuilder` with a default initial capacity (`256` bytes).
+pub fn StunMessageBuilder.new(msg_type: MessageType, tid: TransactionId) -> StunMessageBuilder {
+    StunMessageBuilder.with_capacity(msg_type, tid, 256u64)
+}
+
+/// Create a new `StunMessageBuilder` preallocating `cap` bytes (minimum `20`).
+pub fn StunMessageBuilder.with_capacity(
+    msg_type: MessageType,
+    tid: TransactionId,
+    cap: u64,
+) -> StunMessageBuilder {
+    let actual_cap: u64 = if cap < HEADER_LEN { HEADER_LEN } else { cap }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(actual_cap)
+    init_header(mut buf, msg_type, tid)
+    StunMessageBuilder {
+        buf,
+        tid,
+        has_integrity_sha1: false,
+        has_integrity_sha256: false,
+        has_fingerprint: false,
+    }
+}
+
+/// Create a Request message builder for `method`.
+pub fn StunMessageBuilder.request(method: MessageMethod, tid: TransactionId) -> StunMessageBuilder {
+    StunMessageBuilder.new(MessageType.from_class_method(.Request, method), tid)
+}
+
+/// Create an Indication message builder for `method`.
+pub fn StunMessageBuilder.indication(method: MessageMethod, tid: TransactionId) -> StunMessageBuilder {
+    StunMessageBuilder.new(MessageType.from_class_method(.Indication, method), tid)
+}
+
+/// Create a Success Response message builder for `method`.
+pub fn StunMessageBuilder.success_response(
+    method: MessageMethod,
+    tid: TransactionId,
+) -> StunMessageBuilder {
+    StunMessageBuilder.new(MessageType.from_class_method(.SuccessResponse, method), tid)
+}
+
+/// Create an Error Response message builder for `method`.
+pub fn StunMessageBuilder.error_response(
+    method: MessageMethod,
+    tid: TransactionId,
+) -> StunMessageBuilder {
+    StunMessageBuilder.new(MessageType.from_class_method(.ErrorResponse, method), tid)
+}
+
+/// Reset the builder in place to start encoding a new message without reallocating its buffer.
+pub fn StunMessageBuilder.reset(
+    mut b: StunMessageBuilder,
+    msg_type: MessageType,
+    tid: TransactionId,
+) {
+    init_header(mut b.buf, msg_type, tid)
+    b.tid = tid
+    b.has_integrity_sha1 = false
+    b.has_integrity_sha256 = false
+    b.has_fingerprint = false
+}
+
+/// Current encoded message byte length (including the 20-byte STUN header).
+@inline(always)
+pub fn StunMessageBuilder.len(b: StunMessageBuilder) -> u64 {
+    b.buf.len()
+}
+
+/// Borrow the encoded wire bytes of the message built so far.
+@inline(always)
+pub fn StunMessageBuilder.as_bytes(b: StunMessageBuilder) -> [u8] {
+    b.buf.view_of()
+}
+
+/// Consume the builder and return its backing `Vec<u8>` with zero extra copy.
+pub fn StunMessageBuilder.into_vec(move b: StunMessageBuilder) -> Vec<u8> {
+    match move b {
+        StunMessageBuilder { buf, .. } => buf.into_vec(),
+    }
+}
+
+priv fn StunMessageBuilder.patch_header_len(mut b: StunMessageBuilder, body_len: u64) fails { StunError } {
+    if body_len > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: body_len }
+    }
+    let len_slice: [u8] = b.buf.slice_mut(2u64, 4u64)
+    std.bytes.store_u16_be_slice(mut len_slice, 0u64, body_len.to_u16())
+}
+
+priv fn StunMessageBuilder.ensure_can_add_normal(
+    b: StunMessageBuilder,
+    attr_type: u16,
+) fails { StunError } {
+    if b.has_fingerprint || b.has_integrity_sha1 || b.has_integrity_sha256 {
+        fail .AttributeOrder { attr_type }
+    }
+}
+
+priv fn StunMessageBuilder.push_pad_zeros(mut b: StunMessageBuilder, unpadded_len: u64) {
+    let pad: u64 = pad4(unpadded_len) - unpadded_len
+    let i: u64 = 0u64
+    while i < pad {
+        b.buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Append a raw TLV attribute with automatic 4-byte zero padding and `header.length` update.
+/// Rejects `MESSAGE-INTEGRITY`, `MESSAGE-INTEGRITY-SHA256`, and `FINGERPRINT` — use the
+/// dedicated signing methods instead.
+pub fn StunMessageBuilder.add_raw_attr(
+    mut b: StunMessageBuilder,
+    attr_type: u16,
+    value: [u8],
+) fails { StunError } {
+    if attr_type == ATTR_MESSAGE_INTEGRITY
+        || attr_type == ATTR_MESSAGE_INTEGRITY_SHA256
+        || attr_type == ATTR_FINGERPRINT
+    {
+        fail .AttributeOrder { attr_type }
+    }
+    b.ensure_can_add_normal(attr_type)?
+    let vlen: u64 = value.len()
+    let padded: u64 = 4u64 + pad4(vlen)
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + padded
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(attr_type)
+    b.buf.push_u16_be(vlen.to_u16())
+    b.buf.push_bytes(value)
+    b.push_pad_zeros(vlen)
+    b.patch_header_len(new_body)?
+}
+
+// ---------------------------------------------------------------------------
+// Address Attribute Writers
+// ---------------------------------------------------------------------------
+
+priv fn StunMessageBuilder.add_plain_addr(
+    mut b: StunMessageBuilder,
+    attr_type: u16,
+    addr: SocketAddr,
+) fails { StunError } {
+    b.ensure_can_add_normal(attr_type)?
+    let vlen: u64 = match addr.ip { .V4 { .. } => 8u64, .V6 { .. } => 20u64 }
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 4u64 + vlen
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(attr_type)
+    b.buf.push_u16_be(vlen.to_u16())
+    encode_mapped_address(addr, mut b.buf)
+    b.patch_header_len(new_body)?
+}
+
+priv fn StunMessageBuilder.add_xor_addr(
+    mut b: StunMessageBuilder,
+    attr_type: u16,
+    addr: SocketAddr,
+) fails { StunError } {
+    b.ensure_can_add_normal(attr_type)?
+    let vlen: u64 = match addr.ip { .V4 { .. } => 8u64, .V6 { .. } => 20u64 }
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 4u64 + vlen
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(attr_type)
+    b.buf.push_u16_be(vlen.to_u16())
+    encode_xor_address(addr, b.tid, mut b.buf)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `MAPPED-ADDRESS` (`0x0001`).
+pub fn StunMessageBuilder.add_mapped_address(
+    mut b: StunMessageBuilder,
+    addr: SocketAddr,
+) fails { StunError } {
+    b.add_plain_addr(ATTR_MAPPED_ADDRESS, addr)?
+}
+
+/// Append `XOR-MAPPED-ADDRESS` (`0x0020`).
+pub fn StunMessageBuilder.add_xor_mapped_address(
+    mut b: StunMessageBuilder,
+    addr: SocketAddr,
+) fails { StunError } {
+    b.add_xor_addr(ATTR_XOR_MAPPED_ADDRESS, addr)?
+}
+
+/// Append `XOR-PEER-ADDRESS` (`0x0012`, TURN RFC 5766 §14.3).
+pub fn StunMessageBuilder.add_xor_peer_address(
+    mut b: StunMessageBuilder,
+    addr: SocketAddr,
+) fails { StunError } {
+    b.add_xor_addr(ATTR_XOR_PEER_ADDRESS, addr)?
+}
+
+/// Append `XOR-RELAYED-ADDRESS` (`0x0016`, TURN RFC 5766 §14.5).
+pub fn StunMessageBuilder.add_xor_relayed_address(
+    mut b: StunMessageBuilder,
+    addr: SocketAddr,
+) fails { StunError } {
+    b.add_xor_addr(ATTR_XOR_RELAYED_ADDRESS, addr)?
+}
+
+/// Append `ALTERNATE-SERVER` (`0x8023`).
+pub fn StunMessageBuilder.add_alternate_server(
+    mut b: StunMessageBuilder,
+    addr: SocketAddr,
+) fails { StunError } {
+    b.add_plain_addr(ATTR_ALTERNATE_SERVER, addr)?
+}
+
+// ---------------------------------------------------------------------------
+// Text, Metadata & Error Attribute Writers
+// ---------------------------------------------------------------------------
+
+priv fn StunMessageBuilder.add_text_attr(
+    mut b: StunMessageBuilder,
+    attr_type: u16,
+    text: str,
+    max_len: u64,
+) fails { StunError } {
+    if max_len != 0u64 && text.len() > max_len {
+        fail .InvalidAttributeLength {
+            attr_type,
+            expected: max_len.to_u16(),
+            actual: text.len().to_u16(),
+        }
+    }
+    b.add_raw_attr(attr_type, text)?
+}
+
+/// Append `USERNAME` (`0x0006`, max 513 bytes).
+pub fn StunMessageBuilder.add_username(mut b: StunMessageBuilder, user: str) fails { StunError } {
+    b.add_text_attr(ATTR_USERNAME, user, 513u64)?
+}
+
+/// Append `REALM` (`0x0014`, max 763 bytes).
+pub fn StunMessageBuilder.add_realm(mut b: StunMessageBuilder, realm: str) fails { StunError } {
+    b.add_text_attr(ATTR_REALM, realm, 763u64)?
+}
+
+/// Append `NONCE` (`0x0015`, max 763 bytes).
+pub fn StunMessageBuilder.add_nonce(mut b: StunMessageBuilder, nonce: str) fails { StunError } {
+    b.add_text_attr(ATTR_NONCE, nonce, 763u64)?
+}
+
+/// Append `SOFTWARE` (`0x8022`, max 763 bytes).
+pub fn StunMessageBuilder.add_software(mut b: StunMessageBuilder, software: str) fails { StunError } {
+    b.add_text_attr(ATTR_SOFTWARE, software, 763u64)?
+}
+
+/// Append `ALTERNATE-DOMAIN` (`0x8003`, RFC 8489 §14.16).
+pub fn StunMessageBuilder.add_alternate_domain(
+    mut b: StunMessageBuilder,
+    domain: str,
+) fails { StunError } {
+    b.add_text_attr(ATTR_ALTERNATE_DOMAIN, domain, 0u64)?
+}
+
+/// Append `ERROR-CODE` (`0x0009`, code in `300..=699`, UTF-8 reason max 763 bytes).
+pub fn StunMessageBuilder.add_error_code(
+    mut b: StunMessageBuilder,
+    code: u16,
+    reason: str,
+) fails { StunError } {
+    b.ensure_can_add_normal(ATTR_ERROR_CODE)?
+    if code < 300u16 || code > 699u16 {
+        fail .InvalidErrorCode { class: (code / 100u16).to_u8(), number: (code % 100u16).to_u8() }
+    }
+    if reason.len() > 763u64 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_ERROR_CODE,
+            expected: 763u16,
+            actual: reason.len().to_u16(),
+        }
+    }
+    let vlen: u64 = 4u64 + reason.len()
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 4u64 + pad4(vlen)
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_ERROR_CODE)
+    b.buf.push_u16_be(vlen.to_u16())
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.buf.push_byte((code / 100u16).to_u8())
+    b.buf.push_byte((code % 100u16).to_u8())
+    b.buf.push_str(reason)
+    b.push_pad_zeros(vlen)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `ADDRESS-ERROR-CODE` (`0x8001`, RFC 8656 §18.12).
+pub fn StunMessageBuilder.add_address_error_code(
+    mut b: StunMessageBuilder,
+    family: AddressFamily,
+    code: u16,
+    reason: str,
+) fails { StunError } {
+    b.ensure_can_add_normal(ATTR_ADDRESS_ERROR_CODE)?
+    if code < 300u16 || code > 699u16 {
+        fail .InvalidErrorCode { class: (code / 100u16).to_u8(), number: (code % 100u16).to_u8() }
+    }
+    if reason.len() > 763u64 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_ADDRESS_ERROR_CODE,
+            expected: 763u16,
+            actual: reason.len().to_u16(),
+        }
+    }
+    let vlen: u64 = 4u64 + reason.len()
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 4u64 + pad4(vlen)
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_ADDRESS_ERROR_CODE)
+    b.buf.push_u16_be(vlen.to_u16())
+    b.buf.push_byte(family.to_u8())
+    b.buf.push_byte(0u8)
+    b.buf.push_byte((code / 100u16).to_u8())
+    b.buf.push_byte((code % 100u16).to_u8())
+    b.buf.push_str(reason)
+    b.push_pad_zeros(vlen)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `UNKNOWN-ATTRIBUTES` (`0x000A`).
+pub fn StunMessageBuilder.add_unknown_attributes(
+    mut b: StunMessageBuilder,
+    attrs: [u16],
+) fails { StunError } {
+    b.ensure_can_add_normal(ATTR_UNKNOWN_ATTRIBUTES)?
+    let vlen: u64 = attrs.len() * 2u64
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 4u64 + pad4(vlen)
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_UNKNOWN_ATTRIBUTES)
+    b.buf.push_u16_be(vlen.to_u16())
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        b.buf.push_u16_be(attrs[i])
+        i += 1u64
+    }
+    b.push_pad_zeros(vlen)
+    b.patch_header_len(new_body)?
+}
+
+// ---------------------------------------------------------------------------
+// TURN & ICE Attribute Writers
+// ---------------------------------------------------------------------------
+
+priv fn StunMessageBuilder.add_u32_attr(
+    mut b: StunMessageBuilder,
+    attr_type: u16,
+    val: u32,
+) fails { StunError } {
+    b.ensure_can_add_normal(attr_type)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 8u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(attr_type)
+    b.buf.push_u16_be(4u16)
+    b.buf.push_u32_be(val)
+    b.patch_header_len(new_body)?
+}
+
+priv fn StunMessageBuilder.add_u64_attr(
+    mut b: StunMessageBuilder,
+    attr_type: u16,
+    val: u64,
+) fails { StunError } {
+    b.ensure_can_add_normal(attr_type)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 12u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(attr_type)
+    b.buf.push_u16_be(8u16)
+    b.buf.push_u64_be(val)
+    b.patch_header_len(new_body)?
+}
+
+priv fn StunMessageBuilder.add_flag_attr(
+    mut b: StunMessageBuilder,
+    attr_type: u16,
+) fails { StunError } {
+    b.ensure_can_add_normal(attr_type)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 4u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(attr_type)
+    b.buf.push_u16_be(0u16)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `CHANNEL-NUMBER` (`0x000C`, RFC 5766 §14.1: `0x4000..=0x7FFF`).
+pub fn StunMessageBuilder.add_channel_number(
+    mut b: StunMessageBuilder,
+    channel: u16,
+) fails { StunError } {
+    if channel < CHANNEL_MIN || channel > CHANNEL_MAX {
+        fail .InvalidChannelNumber { channel }
+    }
+    b.ensure_can_add_normal(ATTR_CHANNEL_NUMBER)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 8u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_CHANNEL_NUMBER)
+    b.buf.push_u16_be(4u16)
+    b.buf.push_u16_be(channel)
+    b.buf.push_u16_be(0u16)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `LIFETIME` (`0x000D`, seconds).
+pub fn StunMessageBuilder.add_lifetime(
+    mut b: StunMessageBuilder,
+    seconds: u32,
+) fails { StunError } {
+    b.add_u32_attr(ATTR_LIFETIME, seconds)?
+}
+
+/// Append `DATA` (`0x0013`, TURN Send/Data payload).
+pub fn StunMessageBuilder.add_data(mut b: StunMessageBuilder, payload: [u8]) fails { StunError } {
+    b.add_raw_attr(ATTR_DATA, payload)?
+}
+
+/// Append `EVEN-PORT` (`0x0018`, RFC 5766 §14.6: 1-byte value + 3 zero padding bytes).
+pub fn StunMessageBuilder.add_even_port(
+    mut b: StunMessageBuilder,
+    reserve_next: bool,
+) fails { StunError } {
+    b.ensure_can_add_normal(ATTR_EVEN_PORT)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 8u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_EVEN_PORT)
+    b.buf.push_u16_be(1u16)
+    b.buf.push_byte(if reserve_next { 0x80u8 } else { 0x00u8 })
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `REQUESTED-TRANSPORT` (`0x0019`, e.g., `TRANSPORT_UDP = 17` or `TRANSPORT_TCP = 6`).
+pub fn StunMessageBuilder.add_requested_transport(
+    mut b: StunMessageBuilder,
+    protocol: u8,
+) fails { StunError } {
+    b.ensure_can_add_normal(ATTR_REQUESTED_TRANSPORT)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 8u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_REQUESTED_TRANSPORT)
+    b.buf.push_u16_be(4u16)
+    b.buf.push_byte(protocol)
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `DONT-FRAGMENT` (`0x001A`, zero-length flag attribute).
+pub fn StunMessageBuilder.add_dont_fragment(mut b: StunMessageBuilder) fails { StunError } {
+    b.add_flag_attr(ATTR_DONT_FRAGMENT)?
+}
+
+/// Append `RESERVATION-TOKEN` (`0x0022`, 8-byte token).
+pub fn StunMessageBuilder.add_reservation_token(
+    mut b: StunMessageBuilder,
+    token: u64,
+) fails { StunError } {
+    b.add_u64_attr(ATTR_RESERVATION_TOKEN, token)?
+}
+
+/// Append `REQUESTED-ADDRESS-FAMILY` (`0x0017`, RFC 6156 / RFC 8656).
+pub fn StunMessageBuilder.add_requested_address_family(
+    mut b: StunMessageBuilder,
+    family: AddressFamily,
+) fails { StunError } {
+    b.ensure_can_add_normal(ATTR_REQUESTED_ADDRESS_FAMILY)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 8u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_REQUESTED_ADDRESS_FAMILY)
+    b.buf.push_u16_be(4u16)
+    b.buf.push_byte(family.to_u8())
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `ADDITIONAL-ADDRESS-FAMILY` (`0x8000`, RFC 8656 §18.11; only IPv6 is permitted).
+pub fn StunMessageBuilder.add_additional_address_family(
+    mut b: StunMessageBuilder,
+    family: AddressFamily,
+) fails { StunError } {
+    if family == .Ipv4 {
+        fail .InvalidAttributeData { attr_type: ATTR_ADDITIONAL_ADDRESS_FAMILY }
+    }
+    b.ensure_can_add_normal(ATTR_ADDITIONAL_ADDRESS_FAMILY)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 8u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_ADDITIONAL_ADDRESS_FAMILY)
+    b.buf.push_u16_be(4u16)
+    b.buf.push_byte(family.to_u8())
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.buf.push_byte(0u8)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `CONNECTION-ID` (`0x002A`, RFC 6062).
+pub fn StunMessageBuilder.add_connection_id(
+    mut b: StunMessageBuilder,
+    connection_id: u32,
+) fails { StunError } {
+    b.add_u32_attr(ATTR_CONNECTION_ID, connection_id)?
+}
+
+/// Append ICE `PRIORITY` (`0x0024`, RFC 8445 §7.1.2).
+pub fn StunMessageBuilder.add_priority(mut b: StunMessageBuilder, priority: u32) fails { StunError } {
+    b.add_u32_attr(ATTR_PRIORITY, priority)?
+}
+
+/// Append ICE `USE-CANDIDATE` (`0x0025`, RFC 8445 §7.1.2).
+pub fn StunMessageBuilder.add_use_candidate(mut b: StunMessageBuilder) fails { StunError } {
+    b.add_flag_attr(ATTR_USE_CANDIDATE)?
+}
+
+/// Append ICE `ICE-CONTROLLED` (`0x8029`, RFC 8445 §7.1.2).
+pub fn StunMessageBuilder.add_ice_controlled(
+    mut b: StunMessageBuilder,
+    tie_breaker: u64,
+) fails { StunError } {
+    b.add_u64_attr(ATTR_ICE_CONTROLLED, tie_breaker)?
+}
+
+/// Append ICE `ICE-CONTROLLING` (`0x802A`, RFC 8445 §7.1.2).
+pub fn StunMessageBuilder.add_ice_controlling(
+    mut b: StunMessageBuilder,
+    tie_breaker: u64,
+) fails { StunError } {
+    b.add_u64_attr(ATTR_ICE_CONTROLLING, tie_breaker)?
+}
+
+/// Append `PASSWORD-ALGORITHM` (`0x001D`, RFC 8489 §14.12).
+pub fn StunMessageBuilder.add_password_algorithm(
+    mut b: StunMessageBuilder,
+    kind: PasswordAlgorithmKind,
+) fails { StunError } {
+    b.ensure_can_add_normal(ATTR_PASSWORD_ALGORITHM)?
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 8u64
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_PASSWORD_ALGORITHM)
+    b.buf.push_u16_be(4u16)
+    b.buf.push_u16_be(kind.to_u16())
+    b.buf.push_u16_be(0u16)
+    b.patch_header_len(new_body)?
+}
+
+/// Append `PASSWORD-ALGORITHMS` (`0x8002`, RFC 8489 §14.11).
+pub fn StunMessageBuilder.add_password_algorithms(
+    mut b: StunMessageBuilder,
+    kinds: [PasswordAlgorithmKind],
+) fails { StunError } {
+    b.ensure_can_add_normal(ATTR_PASSWORD_ALGORITHMS)?
+    if kinds.len() == 0u64 {
+        fail .InvalidAttributeData { attr_type: ATTR_PASSWORD_ALGORITHMS }
+    }
+    let vlen: u64 = kinds.len() * 4u64
+    let new_body: u64 = (b.buf.len() - HEADER_LEN) + 4u64 + vlen
+    if new_body > MAX_BODY_LEN {
+        fail .MessageTooLarge { size: new_body }
+    }
+    b.buf.push_u16_be(ATTR_PASSWORD_ALGORITHMS)
+    b.buf.push_u16_be(vlen.to_u16())
+    let i: u64 = 0u64
+    while i < kinds.len() {
+        b.buf.push_u16_be(kinds[i].to_u16())
+        b.buf.push_u16_be(0u16)
+        i += 1u64
+    }
+    b.patch_header_len(new_body)?
+}
+
+/// Append `USERHASH` (`0x001E`, RFC 8489 §14.4: 32-byte SHA-256 hash).
+pub fn StunMessageBuilder.add_userhash(
+    mut b: StunMessageBuilder,
+    hash: [u8; 32],
+) fails { StunError } {
+    b.add_raw_attr(ATTR_USERHASH, hash)?
+}
+
+// ---------------------------------------------------------------------------
+// Integrity & Fingerprint Signing (Automatic Header Length Adjustment)
+// ---------------------------------------------------------------------------
+
+/// Compute and append `MESSAGE-INTEGRITY` (`0x0008`, HMAC-SHA1, RFC 5389 §15.4)
+/// using raw key bytes (short-term password or 16-byte MD5 long-term key), automatically
+/// adjusting `header.length` to include the 24-byte TLV before hashing.
+pub fn StunMessageBuilder.add_message_integrity(
+    mut b: StunMessageBuilder,
+    key: [u8],
+) fails { StunError } {
+    if b.has_integrity_sha1 || b.has_integrity_sha256 || b.has_fingerprint {
+        fail .AttributeOrder { attr_type: ATTR_MESSAGE_INTEGRITY }
+    }
+    let pre_len: u64 = b.buf.len()
+    let new_body: u64 = (pre_len - HEADER_LEN) + 24u64
+    b.patch_header_len(new_body)?
+    let mac: [u8; 20] = hmac_sha1(key, b.buf.view_of())
+    b.buf.push_u16_be(ATTR_MESSAGE_INTEGRITY)
+    b.buf.push_u16_be(20u16)
+    b.buf.push_bytes(mac)
+    b.has_integrity_sha1 = true
+}
+
+/// Compute and append `MESSAGE-INTEGRITY` (HMAC-SHA1) with RFC 5389 long-term credentials
+/// (`MD5(username ":" realm ":" password)`).
+pub fn StunMessageBuilder.add_message_integrity_long_term_md5(
+    mut b: StunMessageBuilder,
+    username: [u8],
+    realm: [u8],
+    password: [u8],
+) fails { StunError } {
+    let key: [u8; 16] = long_term_key_md5(username, realm, password)
+    b.add_message_integrity(key)?
+}
+
+/// Compute and append `MESSAGE-INTEGRITY-SHA256` (`0x001C`, HMAC-SHA256, RFC 8489 §14.6)
+/// using raw key bytes (short-term password or 32-byte SHA-256 long-term key), automatically
+/// adjusting `header.length` to include the 36-byte TLV before hashing.
+/// May follow `MESSAGE-INTEGRITY` (SHA-1) for dual-integrity negotiation per RFC 8489 §14.6.
+pub fn StunMessageBuilder.add_message_integrity_sha256(
+    mut b: StunMessageBuilder,
+    key: [u8],
+) fails { StunError } {
+    if b.has_integrity_sha256 || b.has_fingerprint {
+        fail .AttributeOrder { attr_type: ATTR_MESSAGE_INTEGRITY_SHA256 }
+    }
+    let pre_len: u64 = b.buf.len()
+    let new_body: u64 = (pre_len - HEADER_LEN) + 36u64
+    b.patch_header_len(new_body)?
+    let mac: [u8; 32] = hmac_sha256(key, b.buf.view_of())
+    b.buf.push_u16_be(ATTR_MESSAGE_INTEGRITY_SHA256)
+    b.buf.push_u16_be(32u16)
+    b.buf.push_bytes(mac)
+    b.has_integrity_sha256 = true
+}
+
+/// Compute and append `MESSAGE-INTEGRITY-SHA256` (HMAC-SHA256) with RFC 8489 long-term
+/// credentials (`SHA-256(username ":" realm ":" password)`).
+pub fn StunMessageBuilder.add_message_integrity_long_term_sha256(
+    mut b: StunMessageBuilder,
+    username: [u8],
+    realm: [u8],
+    password: [u8],
+) fails { StunError } {
+    let key: [u8; 32] = long_term_key_sha256(username, realm, password)
+    b.add_message_integrity_sha256(key)?
+}
+
+/// Compute and append `FINGERPRINT` (`0x8028`, `CRC32(msg) ^ 0x5354554E`, RFC 5389 §15.5),
+/// automatically adjusting `header.length` to include the 8-byte TLV before computing CRC-32.
+/// Must be the final attribute in the message.
+pub fn StunMessageBuilder.add_fingerprint(mut b: StunMessageBuilder) fails { StunError } {
+    if b.has_fingerprint {
+        fail .AttributeOrder { attr_type: ATTR_FINGERPRINT }
+    }
+    let pre_len: u64 = b.buf.len()
+    let new_body: u64 = (pre_len - HEADER_LEN) + 8u64
+    b.patch_header_len(new_body)?
+    let fp: u32 = stun_fingerprint(b.buf.view_of())
+    b.buf.push_u16_be(ATTR_FINGERPRINT)
+    b.buf.push_u16_be(4u16)
+    b.buf.push_u32_be(fp)
+    b.has_fingerprint = true
+}

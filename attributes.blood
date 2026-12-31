@@ -1,0 +1,968 @@
+/// Zero-allocation STUN (RFC 5389 / RFC 8489), TURN (RFC 5766 / RFC 8656 / RFC 6062),
+/// and ICE (RFC 8445) attribute TLV iterator (`AttrIter`), typed decoders, and encoders
+/// covering 33 official attributes.
+namespace stun_turn_wire
+
+// ---------------------------------------------------------------------------
+// Official STUN / TURN / ICE Attribute Type Constants
+// ---------------------------------------------------------------------------
+
+// Comprehension-required range (0x0000..=0x7FFF)
+/// RFC 5389 §15.1 MAPPED-ADDRESS (`0x0001`).
+pub const ATTR_MAPPED_ADDRESS: u16 = 0x0001u16
+/// RFC 5389 §15.3 USERNAME (`0x0006`).
+pub const ATTR_USERNAME: u16 = 0x0006u16
+/// RFC 5389 §15.4 MESSAGE-INTEGRITY (`0x0008`).
+pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008u16
+/// RFC 5389 §15.6 ERROR-CODE (`0x0009`).
+pub const ATTR_ERROR_CODE: u16 = 0x0009u16
+/// RFC 5389 §15.9 UNKNOWN-ATTRIBUTES (`0x000A`).
+pub const ATTR_UNKNOWN_ATTRIBUTES: u16 = 0x000Au16
+/// RFC 5766 §14.1 CHANNEL-NUMBER (`0x000C`).
+pub const ATTR_CHANNEL_NUMBER: u16 = 0x000Cu16
+/// RFC 5766 §14.2 LIFETIME (`0x000D`).
+pub const ATTR_LIFETIME: u16 = 0x000Du16
+/// RFC 5766 §14.3 XOR-PEER-ADDRESS (`0x0012`).
+pub const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012u16
+/// RFC 5766 §14.4 DATA (`0x0013`).
+pub const ATTR_DATA: u16 = 0x0013u16
+/// RFC 5389 §15.7 REALM (`0x0014`).
+pub const ATTR_REALM: u16 = 0x0014u16
+/// RFC 5389 §15.8 NONCE (`0x0015`).
+pub const ATTR_NONCE: u16 = 0x0015u16
+/// RFC 5766 §14.5 XOR-RELAYED-ADDRESS (`0x0016`).
+pub const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016u16
+/// RFC 6156 §4.1.1 / RFC 8656 §18.7 REQUESTED-ADDRESS-FAMILY (`0x0017`).
+pub const ATTR_REQUESTED_ADDRESS_FAMILY: u16 = 0x0017u16
+/// RFC 5766 §14.6 EVEN-PORT (`0x0018`).
+pub const ATTR_EVEN_PORT: u16 = 0x0018u16
+/// RFC 5766 §14.7 REQUESTED-TRANSPORT (`0x0019`).
+pub const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019u16
+/// RFC 5766 §14.8 DONT-FRAGMENT (`0x001A`).
+pub const ATTR_DONT_FRAGMENT: u16 = 0x001Au16
+/// RFC 8489 §14.6 MESSAGE-INTEGRITY-SHA256 (`0x001C`).
+pub const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001Cu16
+/// RFC 8489 §14.12 PASSWORD-ALGORITHM (`0x001D`).
+pub const ATTR_PASSWORD_ALGORITHM: u16 = 0x001Du16
+/// RFC 8489 §14.4 USERHASH (`0x001E`).
+pub const ATTR_USERHASH: u16 = 0x001Eu16
+/// RFC 5389 §15.2 XOR-MAPPED-ADDRESS (`0x0020`).
+pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020u16
+/// RFC 5766 §14.9 RESERVATION-TOKEN (`0x0022`).
+pub const ATTR_RESERVATION_TOKEN: u16 = 0x0022u16
+/// RFC 8445 §7.1.2 PRIORITY (`0x0024`).
+pub const ATTR_PRIORITY: u16 = 0x0024u16
+/// RFC 8445 §7.1.2 USE-CANDIDATE (`0x0025`).
+pub const ATTR_USE_CANDIDATE: u16 = 0x0025u16
+/// RFC 6062 §6.2 CONNECTION-ID (`0x002A`).
+pub const ATTR_CONNECTION_ID: u16 = 0x002Au16
+
+// Comprehension-optional range (0x8000..=0xFFFF)
+/// RFC 8656 §18.11 ADDITIONAL-ADDRESS-FAMILY (`0x8000`).
+pub const ATTR_ADDITIONAL_ADDRESS_FAMILY: u16 = 0x8000u16
+/// RFC 8656 §18.12 ADDRESS-ERROR-CODE (`0x8001`).
+pub const ATTR_ADDRESS_ERROR_CODE: u16 = 0x8001u16
+/// RFC 8489 §14.11 PASSWORD-ALGORITHMS (`0x8002`).
+pub const ATTR_PASSWORD_ALGORITHMS: u16 = 0x8002u16
+/// RFC 8489 §14.16 ALTERNATE-DOMAIN (`0x8003`).
+pub const ATTR_ALTERNATE_DOMAIN: u16 = 0x8003u16
+/// RFC 5389 §15.10 SOFTWARE (`0x8022`).
+pub const ATTR_SOFTWARE: u16 = 0x8022u16
+/// RFC 5389 §15.11 ALTERNATE-SERVER (`0x8023`).
+pub const ATTR_ALTERNATE_SERVER: u16 = 0x8023u16
+/// RFC 5389 §15.5 FINGERPRINT (`0x8028`).
+pub const ATTR_FINGERPRINT: u16 = 0x8028u16
+/// RFC 8445 §7.1.2 ICE-CONTROLLED (`0x8029`).
+pub const ATTR_ICE_CONTROLLED: u16 = 0x8029u16
+/// RFC 8445 §7.1.2 ICE-CONTROLLING (`0x802A`).
+pub const ATTR_ICE_CONTROLLING: u16 = 0x802Au16
+
+// Standard TURN transport protocol numbers (RFC 5766 §14.7 / RFC 6062)
+/// IANA UDP transport protocol number (`17`).
+pub const TRANSPORT_UDP: u8 = 17u8
+/// IANA TCP transport protocol number (`6`).
+pub const TRANSPORT_TCP: u8 = 6u8
+
+// Standard STUN / TURN / ICE error codes
+pub const ERR_TRY_ALTERNATE: u16 = 300u16
+pub const ERR_BAD_REQUEST: u16 = 400u16
+pub const ERR_UNAUTHENTICATED: u16 = 401u16
+pub const ERR_FORBIDDEN: u16 = 403u16
+pub const ERR_UNKNOWN_ATTRIBUTE: u16 = 420u16
+pub const ERR_ALLOCATION_MISMATCH: u16 = 437u16
+pub const ERR_STALE_NONCE: u16 = 438u16
+pub const ERR_ADDRESS_FAMILY_NOT_SUPPORTED: u16 = 440u16
+pub const ERR_WRONG_CREDENTIALS: u16 = 441u16
+pub const ERR_UNSUPPORTED_TRANSPORT_PROTOCOL: u16 = 442u16
+pub const ERR_PEER_ADDRESS_FAMILY_MISMATCH: u16 = 443u16
+pub const ERR_CONNECTION_ALREADY_EXISTS: u16 = 446u16
+pub const ERR_CONNECTION_TIMEOUT_OR_FAILURE: u16 = 447u16
+pub const ERR_ALLOCATION_QUOTA_REACHED: u16 = 486u16
+pub const ERR_ROLE_CONFLICT: u16 = 487u16
+pub const ERR_SERVER_ERROR: u16 = 500u16
+pub const ERR_INSUFFICIENT_CAPACITY: u16 = 508u16
+
+/// True iff `attr_type` lies in the comprehension-required range (`0x0000..=0x7FFF`, RFC 5389 §15).
+@inline(always)
+pub fn is_comprehension_required(attr_type: u16) -> bool {
+    attr_type < 0x8000u16
+}
+
+/// Canonical IANA attribute name for all 33 supported STUN/TURN/ICE attributes.
+pub fn attr_name(attr_type: u16) -> str {
+    match attr_type {
+        0x0001u16 => "MAPPED-ADDRESS",
+        0x0006u16 => "USERNAME",
+        0x0008u16 => "MESSAGE-INTEGRITY",
+        0x0009u16 => "ERROR-CODE",
+        0x000Au16 => "UNKNOWN-ATTRIBUTES",
+        0x000Cu16 => "CHANNEL-NUMBER",
+        0x000Du16 => "LIFETIME",
+        0x0012u16 => "XOR-PEER-ADDRESS",
+        0x0013u16 => "DATA",
+        0x0014u16 => "REALM",
+        0x0015u16 => "NONCE",
+        0x0016u16 => "XOR-RELAYED-ADDRESS",
+        0x0017u16 => "REQUESTED-ADDRESS-FAMILY",
+        0x0018u16 => "EVEN-PORT",
+        0x0019u16 => "REQUESTED-TRANSPORT",
+        0x001Au16 => "DONT-FRAGMENT",
+        0x001Cu16 => "MESSAGE-INTEGRITY-SHA256",
+        0x001Du16 => "PASSWORD-ALGORITHM",
+        0x001Eu16 => "USERHASH",
+        0x0020u16 => "XOR-MAPPED-ADDRESS",
+        0x0022u16 => "RESERVATION-TOKEN",
+        0x0024u16 => "PRIORITY",
+        0x0025u16 => "USE-CANDIDATE",
+        0x002Au16 => "CONNECTION-ID",
+        0x8000u16 => "ADDITIONAL-ADDRESS-FAMILY",
+        0x8001u16 => "ADDRESS-ERROR-CODE",
+        0x8002u16 => "PASSWORD-ALGORITHMS",
+        0x8003u16 => "ALTERNATE-DOMAIN",
+        0x8022u16 => "SOFTWARE",
+        0x8023u16 => "ALTERNATE-SERVER",
+        0x8028u16 => "FINGERPRINT",
+        0x8029u16 => "ICE-CONTROLLED",
+        0x802Au16 => "ICE-CONTROLLING",
+        _ => "UNKNOWN",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation ByteSpan, RawAttrView, and AttrIter
+// ---------------------------------------------------------------------------
+
+/// Offset/length byte range into a source message buffer (`@derive(Copy)`, zero-alloc).
+@derive(Copy, Eq, Hash, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+/// Borrow the slice referenced by `sp` from `src`.
+@inline(always)
+pub fn ByteSpan.slice(sp: ByteSpan, src: [u8]) -> [u8] {
+    src[sp.start..sp.start + sp.len]
+}
+
+/// Zero-allocation view of a single raw STUN attribute TLV header and value location.
+@derive(Copy, Eq, Show)
+pub struct RawAttrView {
+    pub attr_type: u16
+    pub attr_offset: u64
+    pub value_offset: u64
+    pub value_len: u16
+    pub padded_total: u64
+}
+
+/// Borrow the unpadded attribute value bytes from `msg`.
+@inline(always)
+pub fn RawAttrView.value(a: RawAttrView, msg: [u8]) -> [u8] {
+    msg[a.value_offset..a.value_offset + a.value_len.to_u64()]
+}
+
+/// Return the attribute value location as a `ByteSpan`.
+@inline(always)
+pub fn RawAttrView.span(a: RawAttrView) -> ByteSpan {
+    ByteSpan { start: a.value_offset, len: a.value_len.to_u64() }
+}
+
+/// Zero-allocation `@derive(Copy)` cursor iterating STUN TLV attributes over `[pos..end)`.
+@derive(Copy, Eq, Show)
+pub struct AttrIter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Construct an `AttrIter` over a raw STUN message slice (starting at byte 20 up to `20 + length`).
+pub fn AttrIter.from_message(msg: [u8]) -> AttrIter fails { StunError } {
+    let hdr: MessageHeader = MessageHeader.parse(msg)?
+    let total: u64 = hdr.total_len()
+    if msg.len() < total {
+        fail .Truncated { expected: total, actual: msg.len() }
+    }
+    AttrIter { pos: HEADER_LEN, end: total }
+}
+
+/// Advance `it`, validating TLV header and padded bounds against `msg`.
+@inline
+pub fn AttrIter.next(mut it: AttrIter, msg: [u8]) -> Option<RawAttrView> fails { StunError } {
+    if it.pos >= it.end {
+        return .None
+    }
+    if it.end - it.pos < 4u64 {
+        fail .Truncated { expected: it.pos + 4u64, actual: it.end }
+    }
+    let attr_type: u16 = std.bytes.load_u16_be(msg, it.pos)
+    let value_len: u16 = std.bytes.load_u16_be(msg, it.pos + 2u64)
+    let padded_total: u64 = 4u64 + pad4(value_len.to_u64())
+    if it.end - it.pos < padded_total {
+        fail .Truncated { expected: it.pos + padded_total, actual: it.end }
+    }
+    let attr_offset: u64 = it.pos
+    it.pos += padded_total
+    .Some(RawAttrView {
+        attr_type,
+        attr_offset,
+        value_offset: attr_offset + 4u64,
+        value_len,
+        padded_total,
+    })
+}
+
+/// Fast-path iterator advance for an already structurally validated `StunMessageView`
+/// (cannot fail; returns `.None` at end of logical attributes).
+@inline
+pub fn AttrIter.next_valid(mut it: AttrIter, msg: [u8]) -> Option<RawAttrView> {
+    if it.pos >= it.end || it.end - it.pos < 4u64 {
+        return .None
+    }
+    let attr_type: u16 = std.bytes.load_u16_be(msg, it.pos)
+    let value_len: u16 = std.bytes.load_u16_be(msg, it.pos + 2u64)
+    let padded_total: u64 = 4u64 + pad4(value_len.to_u64())
+    if it.end - it.pos < padded_total {
+        return .None
+    }
+    let attr_offset: u64 = it.pos
+    it.pos += padded_total
+    .Some(RawAttrView {
+        attr_type,
+        attr_offset,
+        value_offset: attr_offset + 4u64,
+        value_len,
+        padded_total,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Address Types & Decoders / Encoders (IPv4 & IPv6, Plain & XOR)
+// ---------------------------------------------------------------------------
+
+/// STUN / TURN address family discriminator (`0x01` = IPv4, `0x02` = IPv6).
+@derive(Copy, Eq, Hash, Show)
+pub enum AddressFamily {
+    Ipv4
+    Ipv6
+}
+
+/// Wire byte for `AddressFamily` (`0x01` = IPv4, `0x02` = IPv6).
+@inline(always)
+pub fn AddressFamily.to_u8(f: AddressFamily) -> u8 {
+    match f {
+        .Ipv4 => 0x01u8,
+        .Ipv6 => 0x02u8,
+    }
+}
+
+/// Decode a wire address family byte (`0x01` = IPv4, `0x02` = IPv6).
+@inline(always)
+pub fn AddressFamily.from_u8(raw: u8) -> AddressFamily fails { StunError } {
+    match raw {
+        0x01u8 => .Ipv4,
+        0x02u8 => .Ipv6,
+        _ => fail .InvalidAddressFamily { family: raw },
+    }
+}
+
+/// Zero-allocation IPv4 or IPv6 address.
+@derive(Copy, Eq, Hash, Show)
+pub enum IpAddr {
+    V4 { pub octets: [u8; 4] }
+    V6 { pub octets: [u8; 16] }
+}
+
+/// Zero-allocation IPv4 or IPv6 socket address (IP + UDP/TCP port).
+@derive(Copy, Eq, Hash, Show)
+pub struct SocketAddr {
+    pub ip: IpAddr
+    pub port: u16
+}
+
+/// Construct an IPv4 `SocketAddr`.
+@inline(always)
+pub fn SocketAddr.v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
+    SocketAddr { ip: .V4 { octets: [a, b, c, d] }, port }
+}
+
+/// Construct an IPv6 `SocketAddr` from 16 octets.
+@inline(always)
+pub fn SocketAddr.v6(octets: [u8; 16], port: u16) -> SocketAddr {
+    SocketAddr { ip: .V6 { octets }, port }
+}
+
+/// Construct an IPv6 `SocketAddr` from eight 16-bit big-endian segments.
+pub fn SocketAddr.v6_segments(
+    s0: u16,
+    s1: u16,
+    s2: u16,
+    s3: u16,
+    s4: u16,
+    s5: u16,
+    s6: u16,
+    s7: u16,
+    port: u16,
+) -> SocketAddr {
+    let octets: [u8; 16] = [0u8; 16]
+    std.bytes.store_u16_be_slice(mut octets, 0u64, s0)
+    std.bytes.store_u16_be_slice(mut octets, 2u64, s1)
+    std.bytes.store_u16_be_slice(mut octets, 4u64, s2)
+    std.bytes.store_u16_be_slice(mut octets, 6u64, s3)
+    std.bytes.store_u16_be_slice(mut octets, 8u64, s4)
+    std.bytes.store_u16_be_slice(mut octets, 10u64, s5)
+    std.bytes.store_u16_be_slice(mut octets, 12u64, s6)
+    std.bytes.store_u16_be_slice(mut octets, 14u64, s7)
+    SocketAddr { ip: .V6 { octets }, port }
+}
+
+/// Address family of `addr`.
+@inline(always)
+pub fn SocketAddr.family(addr: SocketAddr) -> AddressFamily {
+    match addr.ip {
+        .V4 { .. } => .Ipv4,
+        .V6 { .. } => .Ipv6,
+    }
+}
+
+/// Parse an unmasked STUN address attribute value (`MAPPED-ADDRESS` / `ALTERNATE-SERVER`).
+/// Zero heap allocations.
+@inline
+pub fn parse_mapped_address(value: [u8], attr_type: u16) -> SocketAddr fails { StunError } {
+    let n: u64 = value.len()
+    if n < 4u64 {
+        fail .InvalidAttributeLength { attr_type, expected: 8u16, actual: n.to_u16() }
+    }
+    let family: AddressFamily = AddressFamily.from_u8(value[1u64])?
+    let port: u16 = std.bytes.load_u16_be(value, 2u64)
+    match family {
+        .Ipv4 => {
+            if n != 8u64 {
+                fail .InvalidAttributeLength { attr_type, expected: 8u16, actual: n.to_u16() }
+            }
+            SocketAddr {
+                ip: .V4 { octets: [value[4u64], value[5u64], value[6u64], value[7u64]] },
+                port,
+            }
+        },
+        .Ipv6 => {
+            if n != 20u64 {
+                fail .InvalidAttributeLength { attr_type, expected: 20u16, actual: n.to_u16() }
+            }
+            SocketAddr {
+                ip: .V6 {
+                    octets: [
+                        value[4u64], value[5u64], value[6u64], value[7u64],
+                        value[8u64], value[9u64], value[10u64], value[11u64],
+                        value[12u64], value[13u64], value[14u64], value[15u64],
+                        value[16u64], value[17u64], value[18u64], value[19u64],
+                    ],
+                },
+                port,
+            }
+        },
+    }
+}
+
+/// Parse and unmask an XOR-encoded STUN/TURN address attribute value (`XOR-MAPPED-ADDRESS`,
+/// `XOR-PEER-ADDRESS`, `XOR-RELAYED-ADDRESS`) per RFC 5389 §15.2:
+/// - Port XOR `0x2112`
+/// - IPv4 address XOR `MAGIC_COOKIE` (`0x2112A442`)
+/// - IPv6 address XOR `MAGIC_COOKIE || transaction_id`
+/// Zero heap allocations.
+@inline
+pub fn parse_xor_address(
+    value: [u8],
+    tid: TransactionId,
+    attr_type: u16,
+) -> SocketAddr fails { StunError } {
+    let n: u64 = value.len()
+    if n < 4u64 {
+        fail .InvalidAttributeLength { attr_type, expected: 8u16, actual: n.to_u16() }
+    }
+    let family: AddressFamily = AddressFamily.from_u8(value[1u64])?
+    let port: u16 = std.bytes.load_u16_be(value, 2u64) ^ MAGIC_COOKIE_HI
+    match family {
+        .Ipv4 => {
+            if n != 8u64 {
+                fail .InvalidAttributeLength { attr_type, expected: 8u16, actual: n.to_u16() }
+            }
+            SocketAddr {
+                ip: .V4 {
+                    octets: [
+                        value[4u64] ^ 0x21u8,
+                        value[5u64] ^ 0x12u8,
+                        value[6u64] ^ 0xA4u8,
+                        value[7u64] ^ 0x42u8,
+                    ],
+                },
+                port,
+            }
+        },
+        .Ipv6 => {
+            if n != 20u64 {
+                fail .InvalidAttributeLength { attr_type, expected: 20u16, actual: n.to_u16() }
+            }
+            SocketAddr {
+                ip: .V6 {
+                    octets: [
+                        value[4u64] ^ 0x21u8,
+                        value[5u64] ^ 0x12u8,
+                        value[6u64] ^ 0xA4u8,
+                        value[7u64] ^ 0x42u8,
+                        value[8u64] ^ tid.bytes[0u64],
+                        value[9u64] ^ tid.bytes[1u64],
+                        value[10u64] ^ tid.bytes[2u64],
+                        value[11u64] ^ tid.bytes[3u64],
+                        value[12u64] ^ tid.bytes[4u64],
+                        value[13u64] ^ tid.bytes[5u64],
+                        value[14u64] ^ tid.bytes[6u64],
+                        value[15u64] ^ tid.bytes[7u64],
+                        value[16u64] ^ tid.bytes[8u64],
+                        value[17u64] ^ tid.bytes[9u64],
+                        value[18u64] ^ tid.bytes[10u64],
+                        value[19u64] ^ tid.bytes[11u64],
+                    ],
+                },
+                port,
+            }
+        },
+    }
+}
+
+/// Append the unmasked wire value (8B for IPv4, 20B for IPv6) of `addr` into `dst`.
+pub fn encode_mapped_address(addr: SocketAddr, mut dst: std.bytes.Bytes) {
+    match addr.ip {
+        .V4 { octets } => {
+            dst.push_byte(0u8)
+            dst.push_byte(0x01u8)
+            dst.push_u16_be(addr.port)
+            dst.push_bytes(octets)
+        },
+        .V6 { octets } => {
+            dst.push_byte(0u8)
+            dst.push_byte(0x02u8)
+            dst.push_u16_be(addr.port)
+            dst.push_bytes(octets)
+        },
+    }
+}
+
+/// Append the XOR-masked wire value (8B for IPv4, 20B for IPv6) of `addr` into `dst`.
+pub fn encode_xor_address(addr: SocketAddr, tid: TransactionId, mut dst: std.bytes.Bytes) {
+    let xport: u16 = addr.port ^ MAGIC_COOKIE_HI
+    match addr.ip {
+        .V4 { octets } => {
+            dst.push_byte(0u8)
+            dst.push_byte(0x01u8)
+            dst.push_u16_be(xport)
+            dst.push_byte(octets[0u64] ^ 0x21u8)
+            dst.push_byte(octets[1u64] ^ 0x12u8)
+            dst.push_byte(octets[2u64] ^ 0xA4u8)
+            dst.push_byte(octets[3u64] ^ 0x42u8)
+        },
+        .V6 { octets } => {
+            dst.push_byte(0u8)
+            dst.push_byte(0x02u8)
+            dst.push_u16_be(xport)
+            dst.push_byte(octets[0u64] ^ 0x21u8)
+            dst.push_byte(octets[1u64] ^ 0x12u8)
+            dst.push_byte(octets[2u64] ^ 0xA4u8)
+            dst.push_byte(octets[3u64] ^ 0x42u8)
+            let i: u64 = 0u64
+            while i < 12u64 {
+                dst.push_byte(octets[4u64 + i] ^ tid.bytes[i])
+                i += 1u64
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Password Algorithm (RFC 8489 §14.11 & §14.12)
+// ---------------------------------------------------------------------------
+
+/// RFC 8489 §14.12 password algorithm identifier.
+@derive(Copy, Eq, Hash, Show)
+pub enum PasswordAlgorithmKind {
+    /// MD5 (`0x0001`).
+    Md5
+    /// SHA-256 (`0x0002`).
+    Sha256
+}
+
+/// Wire `u16` code for `PasswordAlgorithmKind`.
+@inline(always)
+pub fn PasswordAlgorithmKind.to_u16(k: PasswordAlgorithmKind) -> u16 {
+    match k {
+        .Md5 => 0x0001u16,
+        .Sha256 => 0x0002u16,
+    }
+}
+
+/// Decode a wire `u16` password algorithm identifier.
+@inline(always)
+pub fn PasswordAlgorithmKind.from_u16(raw: u16, attr_type: u16) -> PasswordAlgorithmKind fails { StunError } {
+    match raw {
+        0x0001u16 => .Md5,
+        0x0002u16 => .Sha256,
+        _ => fail .InvalidAttributeData { attr_type },
+    }
+}
+
+/// Decoded `PASSWORD-ALGORITHM` entry (zero-allocation).
+@derive(Copy, Eq, Show)
+pub struct PasswordAlgorithmEntry {
+    pub kind: PasswordAlgorithmKind
+    pub params: ByteSpan
+}
+
+/// Zero-allocation iterator over entries inside a `PASSWORD-ALGORITHMS` (`0x8002`) span.
+@derive(Copy, Eq, Show)
+pub struct PasswordAlgorithmsIter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Create a `PasswordAlgorithmsIter` from a decoded `PASSWORD-ALGORITHMS` `ByteSpan`.
+@inline(always)
+pub fn PasswordAlgorithmsIter.from_span(sp: ByteSpan) -> PasswordAlgorithmsIter {
+    PasswordAlgorithmsIter { pos: sp.start, end: sp.start + sp.len }
+}
+
+/// Advance a `PasswordAlgorithmsIter` over `msg`.
+pub fn PasswordAlgorithmsIter.next(
+    mut it: PasswordAlgorithmsIter,
+    msg: [u8],
+) -> Option<PasswordAlgorithmEntry> fails { StunError } {
+    if it.pos >= it.end {
+        return .None
+    }
+    if it.end - it.pos < 4u64 {
+        fail .InvalidAttributeData { attr_type: ATTR_PASSWORD_ALGORITHMS }
+    }
+    let raw_algo: u16 = std.bytes.load_u16_be(msg, it.pos)
+    let param_len: u16 = std.bytes.load_u16_be(msg, it.pos + 2u64)
+    let step: u64 = 4u64 + pad4(param_len.to_u64())
+    if it.end - it.pos < step {
+        fail .InvalidAttributeData { attr_type: ATTR_PASSWORD_ALGORITHMS }
+    }
+    let kind: PasswordAlgorithmKind = PasswordAlgorithmKind.from_u16(raw_algo, ATTR_PASSWORD_ALGORITHMS)?
+    let params: ByteSpan = ByteSpan { start: it.pos + 4u64, len: param_len.to_u64() }
+    it.pos += step
+    .Some(PasswordAlgorithmEntry { kind, params })
+}
+
+// ---------------------------------------------------------------------------
+// Unknown Attributes Iterator (RFC 5389 §15.9)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over 16-bit attribute IDs inside `UNKNOWN-ATTRIBUTES` (`0x000A`).
+@derive(Copy, Eq, Show)
+pub struct UnknownAttrsIter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Create an `UnknownAttrsIter` from a validated `UNKNOWN-ATTRIBUTES` `ByteSpan`.
+@inline(always)
+pub fn UnknownAttrsIter.from_span(sp: ByteSpan) -> UnknownAttrsIter {
+    UnknownAttrsIter { pos: sp.start, end: sp.start + sp.len }
+}
+
+/// Number of 16-bit attribute type entries remaining in `it`.
+@inline(always)
+pub fn UnknownAttrsIter.remaining_count(it: UnknownAttrsIter) -> u64 {
+    if it.end <= it.pos { 0u64 } else { (it.end - it.pos) >> 1u64 }
+}
+
+/// Yield the next 16-bit attribute type from `msg`, or `.None`.
+@inline(always)
+pub fn UnknownAttrsIter.next(mut it: UnknownAttrsIter, msg: [u8]) -> Option<u16> {
+    if it.pos + 2u64 > it.end {
+        return .None
+    }
+    let v: u16 = std.bytes.load_u16_be(msg, it.pos)
+    it.pos += 2u64
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// Typed Attribute Decoders (all zero-allocation!)
+// ---------------------------------------------------------------------------
+
+/// Decoded `ERROR-CODE` (`0x0009`) payload (zero-allocation).
+@derive(Copy, Eq, Show)
+pub struct ErrorCodeView {
+    pub code: u16
+    pub reason: ByteSpan
+}
+
+/// Decoded `ADDRESS-ERROR-CODE` (`0x8001`, RFC 8656 §18.12) payload (zero-allocation).
+@derive(Copy, Eq, Show)
+pub struct AddressErrorCodeView {
+    pub family: AddressFamily
+    pub code: u16
+    pub reason: ByteSpan
+}
+
+@inline
+priv fn validate_utf8_attr(slice: [u8]) fails { StunError } {
+    std.bytes.validate_utf8(slice) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Decode `ERROR-CODE` (`0x0009`) value at `value_offset..value_offset + value.len()`.
+@inline
+pub fn parse_error_code(value: [u8], value_offset: u64) -> ErrorCodeView fails { StunError } {
+    let n: u64 = value.len()
+    if n < 4u64 || n > 767u64 {
+        fail .InvalidAttributeLength { attr_type: ATTR_ERROR_CODE, expected: 4u16, actual: n.to_u16() }
+    }
+    let class_digit: u8 = value[2u64] & 0x07u8
+    let number: u8 = value[3u64]
+    if class_digit < 3u8 || class_digit > 6u8 || number > 99u8 {
+        fail .InvalidErrorCode { class: class_digit, number }
+    }
+    validate_utf8_attr(value[4u64..n])?
+    ErrorCodeView {
+        code: class_digit.to_u16() * 100u16 + number.to_u16(),
+        reason: ByteSpan { start: value_offset + 4u64, len: n - 4u64 },
+    }
+}
+
+/// Decode `ADDRESS-ERROR-CODE` (`0x8001`, RFC 8656 §18.12).
+@inline
+pub fn parse_address_error_code(
+    value: [u8],
+    value_offset: u64,
+) -> AddressErrorCodeView fails { StunError } {
+    let n: u64 = value.len()
+    if n < 4u64 || n > 767u64 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_ADDRESS_ERROR_CODE,
+            expected: 4u16,
+            actual: n.to_u16(),
+        }
+    }
+    let family: AddressFamily = AddressFamily.from_u8(value[0u64])?
+    let class_digit: u8 = value[2u64] & 0x07u8
+    let number: u8 = value[3u64]
+    if class_digit < 3u8 || class_digit > 6u8 || number > 99u8 {
+        fail .InvalidErrorCode { class: class_digit, number }
+    }
+    validate_utf8_attr(value[4u64..n])?
+    AddressErrorCodeView {
+        family,
+        code: class_digit.to_u16() * 100u16 + number.to_u16(),
+        reason: ByteSpan { start: value_offset + 4u64, len: n - 4u64 },
+    }
+}
+
+/// Decode `CHANNEL-NUMBER` (`0x000C`, RFC 5766 §14.1: `0x4000..=0x7FFF`).
+@inline
+pub fn parse_channel_number(value: [u8]) -> u16 fails { StunError } {
+    if value.len() != 4u64 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_CHANNEL_NUMBER,
+            expected: 4u16,
+            actual: value.len().to_u16(),
+        }
+    }
+    let ch: u16 = std.bytes.load_u16_be(value, 0u64)
+    if ch < CHANNEL_MIN || ch > CHANNEL_MAX {
+        fail .InvalidChannelNumber { channel: ch }
+    }
+    ch
+}
+
+/// Decode a 4-byte big-endian `u32` attribute (`LIFETIME`, `PRIORITY`, `CONNECTION-ID`).
+@inline
+pub fn parse_u32_attr(value: [u8], attr_type: u16) -> u32 fails { StunError } {
+    if value.len() != 4u64 {
+        fail .InvalidAttributeLength { attr_type, expected: 4u16, actual: value.len().to_u16() }
+    }
+    std.bytes.load_u32_be(value, 0u64)
+}
+
+/// Decode an 8-byte big-endian `u64` attribute (`RESERVATION-TOKEN`, `ICE-CONTROLLED`, `ICE-CONTROLLING`).
+@inline
+pub fn parse_u64_attr(value: [u8], attr_type: u16) -> u64 fails { StunError } {
+    if value.len() != 8u64 {
+        fail .InvalidAttributeLength { attr_type, expected: 8u16, actual: value.len().to_u16() }
+    }
+    std.bytes.load_u64_be(value, 0u64)
+}
+
+/// Decode `EVEN-PORT` (`0x0018`, RFC 5766 §14.6): returns `true` iff the R bit (MSB `0x80`) is set.
+@inline
+pub fn parse_even_port(value: [u8]) -> bool fails { StunError } {
+    if value.len() != 1u64 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_EVEN_PORT,
+            expected: 1u16,
+            actual: value.len().to_u16(),
+        }
+    }
+    (value[0u64] & 0x80u8) != 0u8
+}
+
+/// Decode `REQUESTED-TRANSPORT` (`0x0019`, RFC 5766 §14.7): returns the IANA protocol byte.
+@inline
+pub fn parse_requested_transport(value: [u8]) -> u8 fails { StunError } {
+    if value.len() != 4u64 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_REQUESTED_TRANSPORT,
+            expected: 4u16,
+            actual: value.len().to_u16(),
+        }
+    }
+    value[0u64]
+}
+
+/// Decode `REQUESTED-ADDRESS-FAMILY` (`0x0017`) or `ADDITIONAL-ADDRESS-FAMILY` (`0x8000`).
+@inline
+pub fn parse_address_family_attr(value: [u8], attr_type: u16) -> AddressFamily fails { StunError } {
+    if value.len() != 4u64 {
+        fail .InvalidAttributeLength { attr_type, expected: 4u16, actual: value.len().to_u16() }
+    }
+    let fam: AddressFamily = AddressFamily.from_u8(value[0u64])?
+    if attr_type == ATTR_ADDITIONAL_ADDRESS_FAMILY && fam == .Ipv4 {
+        fail .InvalidAttributeData { attr_type }
+    }
+    fam
+}
+
+/// Decode `PASSWORD-ALGORITHM` (`0x001D`, RFC 8489 §14.12).
+@inline
+pub fn parse_password_algorithm(
+    value: [u8],
+    value_offset: u64,
+) -> PasswordAlgorithmEntry fails { StunError } {
+    let n: u64 = value.len()
+    if n < 4u64 || (n & 3u64) != 0u64 {
+        fail .InvalidAttributeData { attr_type: ATTR_PASSWORD_ALGORITHM }
+    }
+    let raw_algo: u16 = std.bytes.load_u16_be(value, 0u64)
+    let param_len: u16 = std.bytes.load_u16_be(value, 2u64)
+    if 4u64 + pad4(param_len.to_u64()) != n {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_PASSWORD_ALGORITHM,
+            expected: (4u64 + pad4(param_len.to_u64())).to_u16(),
+            actual: n.to_u16(),
+        }
+    }
+    let kind: PasswordAlgorithmKind = PasswordAlgorithmKind.from_u16(raw_algo, ATTR_PASSWORD_ALGORITHM)?
+    PasswordAlgorithmEntry {
+        kind,
+        params: ByteSpan { start: value_offset + 4u64, len: param_len.to_u64() },
+    }
+}
+
+/// Decode a `FINGERPRINT` (`0x8028`) attribute value, returning `(wire_value, crc32)`.
+@inline
+pub fn parse_fingerprint(value: [u8]) -> (u32, u32) fails { StunError } {
+    if value.len() != 4u64 {
+        fail .InvalidAttributeLength {
+            attr_type: ATTR_FINGERPRINT,
+            expected: 4u16,
+            actual: value.len().to_u16(),
+        }
+    }
+    let wire_val: u32 = std.bytes.load_u32_be(value, 0u64)
+    (wire_val, wire_val ^ FINGERPRINT_XOR)
+}
+
+/// Validate a UTF-8 text attribute (`USERNAME`, `REALM`, `NONCE`, `SOFTWARE`, `ALTERNATE-DOMAIN`)
+/// against its RFC byte-length limit and UTF-8 well-formedness (zero heap allocations).
+@inline
+pub fn parse_utf8_attr(
+    value: [u8],
+    value_offset: u64,
+    attr_type: u16,
+    max_len: u64,
+) -> ByteSpan fails { StunError } {
+    if max_len != 0u64 && value.len() > max_len {
+        fail .InvalidAttributeLength {
+            attr_type,
+            expected: max_len.to_u16(),
+            actual: value.len().to_u16(),
+        }
+    }
+    validate_utf8_attr(value)?
+    ByteSpan { start: value_offset, len: value.len() }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Zero-Allocation Decoded Attribute Enum (`AttrView`)
+// ---------------------------------------------------------------------------
+
+/// Typed zero-allocation view of any STUN / TURN / ICE attribute (`@derive(Copy, Eq, Show)`).
+/// Variable-length UTF-8 and binary payloads are returned as validated `ByteSpan` offsets into
+/// the original message buffer.
+@derive(Copy, Eq, Show)
+pub enum AttrView {
+    MappedAddress(SocketAddr)
+    XorMappedAddress(SocketAddr)
+    XorPeerAddress(SocketAddr)
+    XorRelayedAddress(SocketAddr)
+    AlternateServer(SocketAddr)
+    Username(ByteSpan)
+    Realm(ByteSpan)
+    Nonce(ByteSpan)
+    Software(ByteSpan)
+    AlternateDomain(ByteSpan)
+    Data(ByteSpan)
+    ErrorCode(ErrorCodeView)
+    AddressErrorCode(AddressErrorCodeView)
+    UnknownAttributes(ByteSpan)
+    ChannelNumber(u16)
+    Lifetime(u32)
+    EvenPort { pub reserve_next: bool }
+    RequestedTransport(u8)
+    DontFragment
+    ReservationToken(u64)
+    RequestedAddressFamily(AddressFamily)
+    AdditionalAddressFamily(AddressFamily)
+    ConnectionId(u32)
+    Priority(u32)
+    UseCandidate
+    IceControlled(u64)
+    IceControlling(u64)
+    PasswordAlgorithm(PasswordAlgorithmEntry)
+    PasswordAlgorithms(ByteSpan)
+    Userhash(ByteSpan)
+    MessageIntegrity(ByteSpan)
+    MessageIntegritySha256(ByteSpan)
+    Fingerprint { pub wire_value: u32, pub crc32: u32 }
+    Unknown { pub attr_type: u16, pub value: ByteSpan }
+}
+
+/// Decode a `RawAttrView` into a strongly-typed zero-allocation `AttrView`.
+/// Validates every RFC length, range, family, and UTF-8 constraint with zero heap allocations.
+pub fn decode_attr_view(
+    raw: RawAttrView,
+    msg: [u8],
+    tid: TransactionId,
+) -> AttrView fails { StunError } {
+    let val: [u8] = raw.value(msg)
+    let off: u64 = raw.value_offset
+    match raw.attr_type {
+        0x0001u16 => .MappedAddress(parse_mapped_address(val, ATTR_MAPPED_ADDRESS)?),
+        0x0006u16 => .Username(parse_utf8_attr(val, off, ATTR_USERNAME, 513u64)?),
+        0x0008u16 => {
+            if val.len() != 20u64 {
+                fail .InvalidAttributeLength {
+                    attr_type: ATTR_MESSAGE_INTEGRITY,
+                    expected: 20u16,
+                    actual: raw.value_len,
+                }
+            }
+            .MessageIntegrity(raw.span())
+        },
+        0x0009u16 => .ErrorCode(parse_error_code(val, off)?),
+        0x000Au16 => {
+            if (val.len() & 1u64) != 0u64 {
+                fail .InvalidAttributeData { attr_type: ATTR_UNKNOWN_ATTRIBUTES }
+            }
+            .UnknownAttributes(raw.span())
+        },
+        0x000Cu16 => .ChannelNumber(parse_channel_number(val)?),
+        0x000Du16 => .Lifetime(parse_u32_attr(val, ATTR_LIFETIME)?),
+        0x0012u16 => .XorPeerAddress(parse_xor_address(val, tid, ATTR_XOR_PEER_ADDRESS)?),
+        0x0013u16 => .Data(raw.span()),
+        0x0014u16 => .Realm(parse_utf8_attr(val, off, ATTR_REALM, 763u64)?),
+        0x0015u16 => .Nonce(parse_utf8_attr(val, off, ATTR_NONCE, 763u64)?),
+        0x0016u16 => .XorRelayedAddress(parse_xor_address(val, tid, ATTR_XOR_RELAYED_ADDRESS)?),
+        0x0017u16 => .RequestedAddressFamily(parse_address_family_attr(val, ATTR_REQUESTED_ADDRESS_FAMILY)?),
+        0x0018u16 => .EvenPort { reserve_next: parse_even_port(val)? },
+        0x0019u16 => .RequestedTransport(parse_requested_transport(val)?),
+        0x001Au16 => {
+            if val.len() != 0u64 {
+                fail .InvalidAttributeLength {
+                    attr_type: ATTR_DONT_FRAGMENT,
+                    expected: 0u16,
+                    actual: raw.value_len,
+                }
+            }
+            .DontFragment
+        },
+        0x001Cu16 => {
+            if val.len() < 16u64 || val.len() > 32u64 || (val.len() & 3u64) != 0u64 {
+                fail .InvalidAttributeLength {
+                    attr_type: ATTR_MESSAGE_INTEGRITY_SHA256,
+                    expected: 32u16,
+                    actual: raw.value_len,
+                }
+            }
+            .MessageIntegritySha256(raw.span())
+        },
+        0x001Du16 => .PasswordAlgorithm(parse_password_algorithm(val, off)?),
+        0x001Eu16 => {
+            if val.len() != 32u64 {
+                fail .InvalidAttributeLength {
+                    attr_type: ATTR_USERHASH,
+                    expected: 32u16,
+                    actual: raw.value_len,
+                }
+            }
+            .Userhash(raw.span())
+        },
+        0x0020u16 => .XorMappedAddress(parse_xor_address(val, tid, ATTR_XOR_MAPPED_ADDRESS)?),
+        0x0022u16 => .ReservationToken(parse_u64_attr(val, ATTR_RESERVATION_TOKEN)?),
+        0x0024u16 => .Priority(parse_u32_attr(val, ATTR_PRIORITY)?),
+        0x0025u16 => {
+            if val.len() != 0u64 {
+                fail .InvalidAttributeLength {
+                    attr_type: ATTR_USE_CANDIDATE,
+                    expected: 0u16,
+                    actual: raw.value_len,
+                }
+            }
+            .UseCandidate
+        },
+        0x002Au16 => .ConnectionId(parse_u32_attr(val, ATTR_CONNECTION_ID)?),
+        0x8000u16 => .AdditionalAddressFamily(parse_address_family_attr(val, ATTR_ADDITIONAL_ADDRESS_FAMILY)?),
+        0x8001u16 => .AddressErrorCode(parse_address_error_code(val, off)?),
+        0x8002u16 => {
+            if val.len() < 4u64 || (val.len() & 3u64) != 0u64 {
+                fail .InvalidAttributeData { attr_type: ATTR_PASSWORD_ALGORITHMS }
+            }
+            // Validate every entry in place (zero-alloc)
+            let piter: PasswordAlgorithmsIter = PasswordAlgorithmsIter.from_span(raw.span())
+            loop {
+                let .Some(_) = piter.next(msg)? else { break }
+            }
+            .PasswordAlgorithms(raw.span())
+        },
+        0x8003u16 => .AlternateDomain(parse_utf8_attr(val, off, ATTR_ALTERNATE_DOMAIN, 0u64)?),
+        0x8022u16 => .Software(parse_utf8_attr(val, off, ATTR_SOFTWARE, 763u64)?),
+        0x8023u16 => .AlternateServer(parse_mapped_address(val, ATTR_ALTERNATE_SERVER)?),
+        0x8028u16 => {
+            let (wire_value, crc32) = parse_fingerprint(val)?
+            .Fingerprint { wire_value, crc32 }
+        },
+        0x8029u16 => .IceControlled(parse_u64_attr(val, ATTR_ICE_CONTROLLED)?),
+        0x802Au16 => .IceControlling(parse_u64_attr(val, ATTR_ICE_CONTROLLING)?),
+        other => .Unknown { attr_type: other, value: raw.span() },
+    }
+}

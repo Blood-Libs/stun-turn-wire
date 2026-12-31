@@ -1,0 +1,825 @@
+/// Pure Blood cryptographic & checksum primitives for STUN / TURN / ICE wire integrity:
+/// - CRC-32 IEEE (ISO 3309 / ITU-T V.42, polynomial `0xEDB88320`) for `FINGERPRINT` (`^ 0x5354554E`)
+/// - SHA-1 (FIPS 180-4) & HMAC-SHA1 (RFC 2104) for `MESSAGE-INTEGRITY` (RFC 5389 §15.4)
+/// - SHA-256 (FIPS 180-4) & HMAC-SHA256 (RFC 2104) for `MESSAGE-INTEGRITY-SHA256` (RFC 8489 §14.6)
+///   and `USERHASH` (RFC 8489 §14.4)
+/// - MD5 (RFC 1321) for legacy long-term credential keys `MD5(user:realm:pass)` (RFC 5389 §15.4)
+/// - Constant-time byte comparison (`ct_eq`)
+///
+/// 100% pure Blood (`caps: []`, `0 unsafe`, zero heap allocations).
+namespace stun_turn_wire
+
+/// RFC 5389 §15.5 FINGERPRINT XOR constant (`"STUN"` in ASCII = `0x5354554E`).
+pub const FINGERPRINT_XOR: u32 = 0x5354_554Eu32
+
+// ---------------------------------------------------------------------------
+// Constant-time byte equality
+// ---------------------------------------------------------------------------
+
+/// Constant-time comparison of two equal-length byte slices (returns `false` if lengths differ).
+@inline
+@overflow(wrap)
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        diff = diff | (a[i] ^ b[i])
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// CRC-32 IEEE 802.3 / ISO 3309 (polynomial 0xEDB88320)
+// ---------------------------------------------------------------------------
+
+/// Standard 256-entry reflected CRC-32 IEEE lookup table (polynomial `0xEDB88320`).
+priv const CRC32_TABLE: [u32; 256] = [
+    0x00000000u32, 0x77073096u32, 0xEE0E612Cu32, 0x990951BAu32, 0x076DC419u32, 0x706AF48Fu32, 0xE963A535u32, 0x9E6495A3u32,
+    0x0EDB8832u32, 0x79DCB8A4u32, 0xE0D5E91Eu32, 0x97D2D988u32, 0x09B64C2Bu32, 0x7EB17CBDu32, 0xE7B82D07u32, 0x90BF1D91u32,
+    0x1DB71064u32, 0x6AB020F2u32, 0xF3B97148u32, 0x84BE41DEu32, 0x1ADAD47Du32, 0x6DDDE4EBu32, 0xF4D4B551u32, 0x83D385C7u32,
+    0x136C9856u32, 0x646BA8C0u32, 0xFD62F97Au32, 0x8A65C9ECu32, 0x14015C4Fu32, 0x63066CD9u32, 0xFA0F3D63u32, 0x8D080DF5u32,
+    0x3B6E20C8u32, 0x4C69105Eu32, 0xD56041E4u32, 0xA2677172u32, 0x3C03E4D1u32, 0x4B04D447u32, 0xD20D85FDu32, 0xA50AB56Bu32,
+    0x35B5A8FAu32, 0x42B2986Cu32, 0xDBBBC9D6u32, 0xACBCF940u32, 0x32D86CE3u32, 0x45DF5C75u32, 0xDCD60DCFu32, 0xABD13D59u32,
+    0x26D930ACu32, 0x51DE003Au32, 0xC8D75180u32, 0xBFD06116u32, 0x21B4F4B5u32, 0x56B3C423u32, 0xCFBA9599u32, 0xB8BDA50Fu32,
+    0x2802B89Eu32, 0x5F058808u32, 0xC60CD9B2u32, 0xB10BE924u32, 0x2F6F7C87u32, 0x58684C11u32, 0xC1611DABu32, 0xB6662D3Du32,
+    0x76DC4190u32, 0x01DB7106u32, 0x98D220BCu32, 0xEFD5102Au32, 0x71B18589u32, 0x06B6B51Fu32, 0x9FBFE4A5u32, 0xE8B8D433u32,
+    0x7807C9A2u32, 0x0F00F934u32, 0x9609A88Eu32, 0xE10E9818u32, 0x7F6A0DBBu32, 0x086D3D2Du32, 0x91646C97u32, 0xE6635C01u32,
+    0x6B6B51F4u32, 0x1C6C6162u32, 0x856530D8u32, 0xF262004Eu32, 0x6C0695EDu32, 0x1B01A57Bu32, 0x8208F4C1u32, 0xF50FC457u32,
+    0x65B0D9C6u32, 0x12B7E950u32, 0x8BBEB8EAu32, 0xFCB9887Cu32, 0x62DD1DDFu32, 0x15DA2D49u32, 0x8CD37CF3u32, 0xFBD44C65u32,
+    0x4DB26158u32, 0x3AB551CEu32, 0xA3BC0074u32, 0xD4BB30E2u32, 0x4ADFA541u32, 0x3DD895D7u32, 0xA4D1C46Du32, 0xD3D6F4FBu32,
+    0x4369E96Au32, 0x346ED9FCu32, 0xAD678846u32, 0xDA60B8D0u32, 0x44042D73u32, 0x33031DE5u32, 0xAA0A4C5Fu32, 0xDD0D7CC9u32,
+    0x5005713Cu32, 0x270241AAu32, 0xBE0B1010u32, 0xC90C2086u32, 0x5768B525u32, 0x206F85B3u32, 0xB966D409u32, 0xCE61E49Fu32,
+    0x5EDEF90Eu32, 0x29D9C998u32, 0xB0D09822u32, 0xC7D7A8B4u32, 0x59B33D17u32, 0x2EB40D81u32, 0xB7BD5C3Bu32, 0xC0BA6CADu32,
+    0xEDB88320u32, 0x9ABFB3B6u32, 0x03B6E20Cu32, 0x74B1D29Au32, 0xEAD54739u32, 0x9DD277AFu32, 0x04DB2615u32, 0x73DC1683u32,
+    0xE3630B12u32, 0x94643B84u32, 0x0D6D6A3Eu32, 0x7A6A5AA8u32, 0xE40ECF0Bu32, 0x9309FF9Du32, 0x0A00AE27u32, 0x7D079EB1u32,
+    0xF00F9344u32, 0x8708A3D2u32, 0x1E01F268u32, 0x6906C2FEu32, 0xF762575Du32, 0x806567CBu32, 0x196C3671u32, 0x6E6B06E7u32,
+    0xFED41B76u32, 0x89D32BE0u32, 0x10DA7A5Au32, 0x67DD4ACCu32, 0xF9B9DF6Fu32, 0x8EBEEFF9u32, 0x17B7BE43u32, 0x60B08ED5u32,
+    0xD6D6A3E8u32, 0xA1D1937Eu32, 0x38D8C2C4u32, 0x4FDFF252u32, 0xD1BB67F1u32, 0xA6BC5767u32, 0x3FB506DDu32, 0x48B2364Bu32,
+    0xD80D2BDAu32, 0xAF0A1B4Cu32, 0x36034AF6u32, 0x41047A60u32, 0xDF60EFC3u32, 0xA867DF55u32, 0x316E8EEFu32, 0x4669BE79u32,
+    0xCB61B38Cu32, 0xBC66831Au32, 0x256FD2A0u32, 0x5268E236u32, 0xCC0C7795u32, 0xBB0B4703u32, 0x220216B9u32, 0x5505262Fu32,
+    0xC5BA3BBEu32, 0xB2BD0B28u32, 0x2BB45A92u32, 0x5CB36A04u32, 0xC2D7FFA7u32, 0xB5D0CF31u32, 0x2CD99E8Bu32, 0x5BDEAE1Du32,
+    0x9B64C2B0u32, 0xEC63F226u32, 0x756AA39Cu32, 0x026D930Au32, 0x9C0906A9u32, 0xEB0E363Fu32, 0x72076785u32, 0x05005713u32,
+    0x95BF4A82u32, 0xE2B87A14u32, 0x7BB12BAEu32, 0x0CB61B38u32, 0x92D28E9Bu32, 0xE5D5BE0Du32, 0x7CDCEFB7u32, 0x0BDBDF21u32,
+    0x86D3D2D4u32, 0xF1D4E242u32, 0x68DDB3F8u32, 0x1FDA836Eu32, 0x81BE16CDu32, 0xF6B9265Bu32, 0x6FB077E1u32, 0x18B74777u32,
+    0x88085AE6u32, 0xFF0F6A70u32, 0x66063BCAu32, 0x11010B5Cu32, 0x8F659EFFu32, 0xF862AE69u32, 0x616BFFD3u32, 0x166CCF45u32,
+    0xA00AE278u32, 0xD70DD2EEu32, 0x4E048354u32, 0x3903B3C2u32, 0xA7672661u32, 0xD06016F7u32, 0x4969474Du32, 0x3E6E77DBu32,
+    0xAED16A4Au32, 0xD9D65ADCu32, 0x40DF0B66u32, 0x37D83BF0u32, 0xA9BCAE53u32, 0xDEBB9EC5u32, 0x47B2CF7Fu32, 0x30B5FFE9u32,
+    0xBDBDF21Cu32, 0xCABAC28Au32, 0x53B39330u32, 0x24B4A3A6u32, 0xBAD03605u32, 0xCDD70693u32, 0x54DE5729u32, 0x23D967BFu32,
+    0xB3667A2Eu32, 0xC4614AB8u32, 0x5D681B02u32, 0x2A6F2B94u32, 0xB40BBE37u32, 0xC30C8EA1u32, 0x5A05DF1Bu32, 0x2D02EF8Du32,
+]
+
+/// Initial running CRC-32 IEEE accumulator (`0xFFFFFFFF`).
+@inline(always)
+pub fn crc32_init() -> u32 {
+    0xFFFF_FFFFu32
+}
+
+/// Update a running CRC-32 IEEE accumulator with `data` (zero heap allocations).
+@inline
+@overflow(wrap)
+pub fn crc32_update(crc0: u32, data: [u8]) -> u32 {
+    let crc: u32 = crc0
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    if n >= 4u64 {
+        let end4: u64 = n - 4u64
+        while i <= end4 {
+            let idx0: u64 = ((crc ^ data[i].to_u32()) & 0xFFu32).to_u64()
+            crc = (crc >> 8u32) ^ CRC32_TABLE[idx0]
+            let idx1: u64 = ((crc ^ data[i + 1u64].to_u32()) & 0xFFu32).to_u64()
+            crc = (crc >> 8u32) ^ CRC32_TABLE[idx1]
+            let idx2: u64 = ((crc ^ data[i + 2u64].to_u32()) & 0xFFu32).to_u64()
+            crc = (crc >> 8u32) ^ CRC32_TABLE[idx2]
+            let idx3: u64 = ((crc ^ data[i + 3u64].to_u32()) & 0xFFu32).to_u64()
+            crc = (crc >> 8u32) ^ CRC32_TABLE[idx3]
+            i += 4u64
+        }
+    }
+    while i < n {
+        let idx: u64 = ((crc ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        crc = (crc >> 8u32) ^ CRC32_TABLE[idx]
+        i += 1u64
+    }
+    crc
+}
+
+/// Finalize a running CRC-32 IEEE accumulator (`crc ^ 0xFFFFFFFF`).
+@inline(always)
+pub fn crc32_finalize(crc: u32) -> u32 {
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Compute standard CRC-32 IEEE (ISO 3309 / ITU-T V.42) over `data`.
+@inline
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    crc32_finalize(crc32_update(crc32_init(), data))
+}
+
+/// Compute the RFC 5389 §15.5 wire `FINGERPRINT` value (`crc32_ieee(data) ^ 0x5354554E`).
+@inline
+pub fn stun_fingerprint(data: [u8]) -> u32 {
+    crc32_ieee(data) ^ FINGERPRINT_XOR
+}
+
+/// Compute the un-XORed CRC-32 for a STUN message whose `FINGERPRINT` attribute starts at
+/// `fp_offset`, using an adjusted message length `fp_offset + 8 - 20` per RFC 5389 §15.5
+/// without copying or mutating `msg` (zero heap allocations).
+@inline
+@overflow(wrap)
+pub fn stun_fingerprint_crc_at(msg: [u8], fp_offset: u64) -> u32 {
+    let adj_len: u16 = (fp_offset + 8u64 - 20u64).to_u16()
+    let hdr4: [u8; 4] = [
+        msg[0u64],
+        msg[1u64],
+        (adj_len >> 8u16).to_u8(),
+        (adj_len & 0xFFu16).to_u8(),
+    ]
+    let c: u32 = crc32_update(crc32_init(), hdr4)
+    c = crc32_update(c, msg[4u64..fp_offset])
+    crc32_finalize(c)
+}
+
+// ---------------------------------------------------------------------------
+// SHA-1 (FIPS 180-4 / RFC 3174) & HMAC-SHA1 (RFC 2104)
+// ---------------------------------------------------------------------------
+
+/// Streaming SHA-1 state (zero heap allocations).
+pub struct Sha1State {
+    priv h: [u32; 5]
+    priv block: [u8; 64]
+    priv buf_len: u64
+    priv total_len: u64
+}
+
+/// Create a fresh SHA-1 hasher state.
+pub fn Sha1State.new() -> Sha1State {
+    Sha1State {
+        h: [
+            0x6745_2301u32,
+            0xEFCD_AB89u32,
+            0x98BA_DCFEu32,
+            0x1032_5476u32,
+            0xC3D2_E1F0u32,
+        ],
+        block: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn sha1_compress(mut h: [u32; 5], blk: [u8], at: u64) {
+    let w: [u32; 80] = [0u32; 80]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        w[i] = std.bytes.load_u32_be(blk, at + i * 4u64)
+        i += 1u64
+    }
+    while i < 80u64 {
+        let t: u32 = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
+        w[i] = t.rotate_left(1u32)
+        i += 1u64
+    }
+
+    let a: u32 = h[0u64]
+    let b: u32 = h[1u64]
+    let c: u32 = h[2u64]
+    let d: u32 = h[3u64]
+    let e: u32 = h[4u64]
+
+    let r: u64 = 0u64
+    while r < 20u64 {
+        let f: u32 = (b & c) | ((~b) & d)
+        let temp: u32 = a.rotate_left(5u32) + f + e + 0x5A82_7999u32 + w[r]
+        e = d
+        d = c
+        c = b.rotate_left(30u32)
+        b = a
+        a = temp
+        r += 1u64
+    }
+    while r < 40u64 {
+        let f: u32 = b ^ c ^ d
+        let temp: u32 = a.rotate_left(5u32) + f + e + 0x6ED9_EBA1u32 + w[r]
+        e = d
+        d = c
+        c = b.rotate_left(30u32)
+        b = a
+        a = temp
+        r += 1u64
+    }
+    while r < 60u64 {
+        let f: u32 = (b & c) | (b & d) | (c & d)
+        let temp: u32 = a.rotate_left(5u32) + f + e + 0x8F1B_BCDCu32 + w[r]
+        e = d
+        d = c
+        c = b.rotate_left(30u32)
+        b = a
+        a = temp
+        r += 1u64
+    }
+    while r < 80u64 {
+        let f: u32 = b ^ c ^ d
+        let temp: u32 = a.rotate_left(5u32) + f + e + 0xCA62_C1D6u32 + w[r]
+        e = d
+        d = c
+        c = b.rotate_left(30u32)
+        b = a
+        a = temp
+        r += 1u64
+    }
+
+    h[0u64] = h[0u64] + a
+    h[1u64] = h[1u64] + b
+    h[2u64] = h[2u64] + c
+    h[3u64] = h[3u64] + d
+    h[4u64] = h[4u64] + e
+}
+
+/// Absorb `data` into the SHA-1 hasher.
+@overflow(wrap)
+pub fn Sha1State.update(mut s: Sha1State, data: [u8]) {
+    let n: u64 = data.len()
+    s.total_len = s.total_len + n
+    let pos: u64 = 0u64
+
+    if s.buf_len > 0u64 {
+        let need: u64 = 64u64 - s.buf_len
+        let take: u64 = if n < need { n } else { need }
+        let k: u64 = 0u64
+        while k < take {
+            s.block[s.buf_len + k] = data[k]
+            k += 1u64
+        }
+        s.buf_len = s.buf_len + take
+        pos = take
+        if s.buf_len == 64u64 {
+            sha1_compress(mut s.h, s.block, 0u64)
+            s.buf_len = 0u64
+        }
+    }
+
+    while pos + 64u64 <= n {
+        sha1_compress(mut s.h, data, pos)
+        pos += 64u64
+    }
+
+    while pos < n {
+        s.block[s.buf_len] = data[pos]
+        s.buf_len = s.buf_len + 1u64
+        pos += 1u64
+    }
+}
+
+/// Finalize the SHA-1 state and return the 20-byte digest.
+@overflow(wrap)
+pub fn Sha1State.finalize(mut s: Sha1State) -> [u8; 20] {
+    let bit_len: u64 = s.total_len << 3u64
+    s.block[s.buf_len] = 0x80u8
+    s.buf_len = s.buf_len + 1u64
+
+    if s.buf_len > 56u64 {
+        while s.buf_len < 64u64 {
+            s.block[s.buf_len] = 0u8
+            s.buf_len = s.buf_len + 1u64
+        }
+        sha1_compress(mut s.h, s.block, 0u64)
+        s.buf_len = 0u64
+    }
+
+    while s.buf_len < 56u64 {
+        s.block[s.buf_len] = 0u8
+        s.buf_len = s.buf_len + 1u64
+    }
+    std.bytes.store_u64_be_slice(mut s.block, 56u64, bit_len)
+    sha1_compress(mut s.h, s.block, 0u64)
+
+    let out: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_be_slice(mut out, 0u64, s.h[0u64])
+    std.bytes.store_u32_be_slice(mut out, 4u64, s.h[1u64])
+    std.bytes.store_u32_be_slice(mut out, 8u64, s.h[2u64])
+    std.bytes.store_u32_be_slice(mut out, 12u64, s.h[3u64])
+    std.bytes.store_u32_be_slice(mut out, 16u64, s.h[4u64])
+    out
+}
+
+/// Compute SHA-1 over a single byte slice.
+pub fn sha1(data: [u8]) -> [u8; 20] {
+    let s: Sha1State = Sha1State.new()
+    s.update(data)
+    s.finalize()
+}
+
+/// Compute HMAC-SHA1 (RFC 2104) over two contiguous segments `part1 || part2`
+/// (zero heap allocations; used for STUN `MESSAGE-INTEGRITY` with adjusted header length).
+@overflow(wrap)
+pub fn hmac_sha1_parts(key: [u8], part1: [u8], part2: [u8]) -> [u8; 20] {
+    let k_block: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let kh: [u8; 20] = sha1(key)
+        let i: u64 = 0u64
+        while i < 20u64 {
+            k_block[i] = kh[i]
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < key.len() {
+            k_block[i] = key[i]
+            i += 1u64
+        }
+    }
+
+    let ipad: [u8; 64] = [0u8; 64]
+    let opad: [u8; 64] = [0u8; 64]
+    let j: u64 = 0u64
+    while j < 64u64 {
+        ipad[j] = k_block[j] ^ 0x36u8
+        opad[j] = k_block[j] ^ 0x5Cu8
+        j += 1u64
+    }
+
+    let inner: Sha1State = Sha1State.new()
+    inner.update(ipad)
+    inner.update(part1)
+    inner.update(part2)
+    let inner_hash: [u8; 20] = inner.finalize()
+
+    let outer: Sha1State = Sha1State.new()
+    outer.update(opad)
+    outer.update(inner_hash)
+    outer.finalize()
+}
+
+/// Compute HMAC-SHA1 (RFC 2104) over `data` using `key`.
+pub fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] {
+    let empty: [u8; 0] = []
+    hmac_sha1_parts(key, data, empty)
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4) & HMAC-SHA256 (RFC 2104 / RFC 8489 §14.6)
+// ---------------------------------------------------------------------------
+
+priv const SHA256_K: [u32; 64] = [
+    0x428A_2F98u32, 0x7137_4491u32, 0xB5C0_FBCFu32, 0xE9B5_DBA5u32, 0x3956_C25Bu32, 0x59F1_11F1u32, 0x923F_82A4u32, 0xAB1C_5ED5u32,
+    0xD807_AA98u32, 0x1283_5B01u32, 0x2431_85BEu32, 0x550C_7DC3u32, 0x72BE_5D74u32, 0x80DE_B1FEu32, 0x9BDC_06A7u32, 0xC19B_F174u32,
+    0xE49B_69C1u32, 0xEFBE_4786u32, 0x0FC1_9DC6u32, 0x240C_A1CCu32, 0x2DE9_2C6Fu32, 0x4A74_84AAu32, 0x5CB0_A9DCu32, 0x76F9_88DAu32,
+    0x983E_5152u32, 0xA831_C66Du32, 0xB003_27C8u32, 0xBF59_7FC7u32, 0xC6E0_0BF3u32, 0xD5A7_9147u32, 0x06CA_6351u32, 0x1429_2967u32,
+    0x27B7_0A85u32, 0x2E1B_2138u32, 0x4D2C_6DFCu32, 0x5338_0D13u32, 0x650A_7354u32, 0x766A_0ABBu32, 0x81C2_C92Eu32, 0x9272_2C85u32,
+    0xA2BF_E8A1u32, 0xA81A_664Bu32, 0xC24B_8B70u32, 0xC76C_51A3u32, 0xD192_E819u32, 0xD699_0624u32, 0xF40E_3585u32, 0x106A_A070u32,
+    0x19A4_C116u32, 0x1E37_6C08u32, 0x2748_774Cu32, 0x34B0_BCB5u32, 0x391C_0CB3u32, 0x4ED8_AA4Au32, 0x5B9C_CA4Fu32, 0x682E_6FF3u32,
+    0x748F_82EEu32, 0x78A5_636Fu32, 0x84C8_7814u32, 0x8CC7_0208u32, 0x90BE_FFFAu32, 0xA450_6CEBu32, 0xBEF9_A3F7u32, 0xC671_78F2u32,
+]
+
+/// Streaming SHA-256 state (zero heap allocations).
+pub struct Sha256State {
+    priv h: [u32; 8]
+    priv block: [u8; 64]
+    priv buf_len: u64
+    priv total_len: u64
+}
+
+/// Create a fresh SHA-256 hasher state.
+pub fn Sha256State.new() -> Sha256State {
+    Sha256State {
+        h: [
+            0x6A09_E667u32,
+            0xBB67_AE85u32,
+            0x3C6E_F372u32,
+            0xA54F_F53Au32,
+            0x510E_527Fu32,
+            0x9B05_688Cu32,
+            0x1F83_D9ABu32,
+            0x5BE0_CD19u32,
+        ],
+        block: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn sha256_compress(mut h: [u32; 8], blk: [u8], at: u64) {
+    let w: [u32; 64] = [0u32; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        w[i] = std.bytes.load_u32_be(blk, at + i * 4u64)
+        i += 1u64
+    }
+    while i < 64u64 {
+        let w15: u32 = w[i - 15u64]
+        let s0: u32 = w15.rotate_right(7u32) ^ w15.rotate_right(18u32) ^ (w15 >> 3u32)
+        let w2: u32 = w[i - 2u64]
+        let s1: u32 = w2.rotate_right(17u32) ^ w2.rotate_right(19u32) ^ (w2 >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        i += 1u64
+    }
+
+    let a: u32 = h[0u64]
+    let b: u32 = h[1u64]
+    let c: u32 = h[2u64]
+    let d: u32 = h[3u64]
+    let e: u32 = h[4u64]
+    let f: u32 = h[5u64]
+    let g: u32 = h[6u64]
+    let hh: u32 = h[7u64]
+
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let s1: u32 = e.rotate_right(6u32) ^ e.rotate_right(11u32) ^ e.rotate_right(25u32)
+        let ch: u32 = (e & f) ^ ((~e) & g)
+        let t1: u32 = hh + s1 + ch + SHA256_K[r] + w[r]
+        let s0: u32 = a.rotate_right(2u32) ^ a.rotate_right(13u32) ^ a.rotate_right(22u32)
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+        let t2: u32 = s0 + maj
+
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        r += 1u64
+    }
+
+    h[0u64] = h[0u64] + a
+    h[1u64] = h[1u64] + b
+    h[2u64] = h[2u64] + c
+    h[3u64] = h[3u64] + d
+    h[4u64] = h[4u64] + e
+    h[5u64] = h[5u64] + f
+    h[6u64] = h[6u64] + g
+    h[7u64] = h[7u64] + hh
+}
+
+/// Absorb `data` into the SHA-256 hasher.
+@overflow(wrap)
+pub fn Sha256State.update(mut s: Sha256State, data: [u8]) {
+    let n: u64 = data.len()
+    s.total_len = s.total_len + n
+    let pos: u64 = 0u64
+
+    if s.buf_len > 0u64 {
+        let need: u64 = 64u64 - s.buf_len
+        let take: u64 = if n < need { n } else { need }
+        let k: u64 = 0u64
+        while k < take {
+            s.block[s.buf_len + k] = data[k]
+            k += 1u64
+        }
+        s.buf_len = s.buf_len + take
+        pos = take
+        if s.buf_len == 64u64 {
+            sha256_compress(mut s.h, s.block, 0u64)
+            s.buf_len = 0u64
+        }
+    }
+
+    while pos + 64u64 <= n {
+        sha256_compress(mut s.h, data, pos)
+        pos += 64u64
+    }
+
+    while pos < n {
+        s.block[s.buf_len] = data[pos]
+        s.buf_len = s.buf_len + 1u64
+        pos += 1u64
+    }
+}
+
+/// Finalize the SHA-256 state and return the 32-byte digest.
+@overflow(wrap)
+pub fn Sha256State.finalize(mut s: Sha256State) -> [u8; 32] {
+    let bit_len: u64 = s.total_len << 3u64
+    s.block[s.buf_len] = 0x80u8
+    s.buf_len = s.buf_len + 1u64
+
+    if s.buf_len > 56u64 {
+        while s.buf_len < 64u64 {
+            s.block[s.buf_len] = 0u8
+            s.buf_len = s.buf_len + 1u64
+        }
+        sha256_compress(mut s.h, s.block, 0u64)
+        s.buf_len = 0u64
+    }
+
+    while s.buf_len < 56u64 {
+        s.block[s.buf_len] = 0u8
+        s.buf_len = s.buf_len + 1u64
+    }
+    std.bytes.store_u64_be_slice(mut s.block, 56u64, bit_len)
+    sha256_compress(mut s.h, s.block, 0u64)
+
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u32_be_slice(mut out, 0u64, s.h[0u64])
+    std.bytes.store_u32_be_slice(mut out, 4u64, s.h[1u64])
+    std.bytes.store_u32_be_slice(mut out, 8u64, s.h[2u64])
+    std.bytes.store_u32_be_slice(mut out, 12u64, s.h[3u64])
+    std.bytes.store_u32_be_slice(mut out, 16u64, s.h[4u64])
+    std.bytes.store_u32_be_slice(mut out, 20u64, s.h[5u64])
+    std.bytes.store_u32_be_slice(mut out, 24u64, s.h[6u64])
+    std.bytes.store_u32_be_slice(mut out, 28u64, s.h[7u64])
+    out
+}
+
+/// Compute SHA-256 over a single byte slice.
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    let s: Sha256State = Sha256State.new()
+    s.update(data)
+    s.finalize()
+}
+
+/// Compute HMAC-SHA256 (RFC 2104) over two contiguous segments `part1 || part2`
+/// (zero heap allocations; used for STUN `MESSAGE-INTEGRITY-SHA256`).
+@overflow(wrap)
+pub fn hmac_sha256_parts(key: [u8], part1: [u8], part2: [u8]) -> [u8; 32] {
+    let k_block: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let kh: [u8; 32] = sha256(key)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            k_block[i] = kh[i]
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < key.len() {
+            k_block[i] = key[i]
+            i += 1u64
+        }
+    }
+
+    let ipad: [u8; 64] = [0u8; 64]
+    let opad: [u8; 64] = [0u8; 64]
+    let j: u64 = 0u64
+    while j < 64u64 {
+        ipad[j] = k_block[j] ^ 0x36u8
+        opad[j] = k_block[j] ^ 0x5Cu8
+        j += 1u64
+    }
+
+    let inner: Sha256State = Sha256State.new()
+    inner.update(ipad)
+    inner.update(part1)
+    inner.update(part2)
+    let inner_hash: [u8; 32] = inner.finalize()
+
+    let outer: Sha256State = Sha256State.new()
+    outer.update(opad)
+    outer.update(inner_hash)
+    outer.finalize()
+}
+
+/// Compute HMAC-SHA256 (RFC 2104) over `data` using `key`.
+pub fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+    let empty: [u8; 0] = []
+    hmac_sha256_parts(key, data, empty)
+}
+
+// ---------------------------------------------------------------------------
+// MD5 (RFC 1321) — for STUN RFC 5389 §15.4 long-term credential keys
+// ---------------------------------------------------------------------------
+
+priv const MD5_K: [u32; 64] = [
+    0xD76AA478u32, 0xE8C7B756u32, 0x242070DBu32, 0xC1BDCEEEu32, 0xF57C0FAFu32, 0x4787C62Au32, 0xA8304613u32, 0xFD469501u32,
+    0x698098D8u32, 0x8B44F7AFu32, 0xFFFF5BB1u32, 0x895CD7BEu32, 0x6B901122u32, 0xFD987193u32, 0xA679438Eu32, 0x49B40821u32,
+    0xF61E2562u32, 0xC040B340u32, 0x265E5A51u32, 0xE9B6C7AAu32, 0xD62F105Du32, 0x02441453u32, 0xD8A1E681u32, 0xE7D3FBC8u32,
+    0x21E1CDE6u32, 0xC33707D6u32, 0xF4D50D87u32, 0x455A14EDu32, 0xA9E3E905u32, 0xFCEFA3F8u32, 0x676F02D9u32, 0x8D2A4C8Au32,
+    0xFFFA3942u32, 0x8771F681u32, 0x6D9D6122u32, 0xFDE5380Cu32, 0xA4BEEA44u32, 0x4BDECFA9u32, 0xF6BB4B60u32, 0xBEBFBC70u32,
+    0x289B7EC6u32, 0xEAA127FAu32, 0xD4EF3085u32, 0x04881D05u32, 0xD9D4D039u32, 0xE6DB99E5u32, 0x1FA27CF8u32, 0xC4AC5665u32,
+    0xF4292244u32, 0x432AFF97u32, 0xAB9423A7u32, 0xFC93A039u32, 0x655B59C3u32, 0x8F0CCC92u32, 0xFFEFF47Du32, 0x85845DD1u32,
+    0x6FA87E4Fu32, 0xFE2CE6E0u32, 0xA3014314u32, 0x4E0811A1u32, 0xF7537E82u32, 0xBD3AF235u32, 0x2AD7D2BBu32, 0xEB86D391u32,
+]
+
+priv const MD5_S: [u32; 64] = [
+    7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+    5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32,
+    4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+    6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+]
+
+/// Streaming MD5 state (zero heap allocations).
+pub struct Md5State {
+    priv h: [u32; 4]
+    priv block: [u8; 64]
+    priv buf_len: u64
+    priv total_len: u64
+}
+
+/// Create a fresh MD5 hasher state.
+pub fn Md5State.new() -> Md5State {
+    Md5State {
+        h: [
+            0x6745_2301u32,
+            0xEFCD_AB89u32,
+            0x98BA_DCFEu32,
+            0x1032_5476u32,
+        ],
+        block: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn md5_compress(mut h: [u32; 4], blk: [u8], at: u64) {
+    let m: [u32; 16] = [0u32; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        m[i] = std.bytes.load_u32_le(blk, at + i * 4u64)
+        i += 1u64
+    }
+
+    let a: u32 = h[0u64]
+    let b: u32 = h[1u64]
+    let c: u32 = h[2u64]
+    let d: u32 = h[3u64]
+
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let f: u32 = 0u32
+        let g: u64 = 0u64
+        if r < 16u64 {
+            f = (b & c) | ((~b) & d)
+            g = r
+        } else if r < 32u64 {
+            f = (d & b) | ((~d) & c)
+            g = (5u64 * r + 1u64) & 15u64
+        } else if r < 48u64 {
+            f = b ^ c ^ d
+            g = (3u64 * r + 5u64) & 15u64
+        } else {
+            f = c ^ (b | (~d))
+            g = (7u64 * r) & 15u64
+        }
+        let temp: u32 = d
+        d = c
+        c = b
+        b = b + (a + f + MD5_K[r] + m[g]).rotate_left(MD5_S[r])
+        a = temp
+        r += 1u64
+    }
+
+    h[0u64] = h[0u64] + a
+    h[1u64] = h[1u64] + b
+    h[2u64] = h[2u64] + c
+    h[3u64] = h[3u64] + d
+}
+
+/// Absorb `data` into the MD5 hasher.
+@overflow(wrap)
+pub fn Md5State.update(mut s: Md5State, data: [u8]) {
+    let n: u64 = data.len()
+    s.total_len = s.total_len + n
+    let pos: u64 = 0u64
+
+    if s.buf_len > 0u64 {
+        let need: u64 = 64u64 - s.buf_len
+        let take: u64 = if n < need { n } else { need }
+        let k: u64 = 0u64
+        while k < take {
+            s.block[s.buf_len + k] = data[k]
+            k += 1u64
+        }
+        s.buf_len = s.buf_len + take
+        pos = take
+        if s.buf_len == 64u64 {
+            md5_compress(mut s.h, s.block, 0u64)
+            s.buf_len = 0u64
+        }
+    }
+
+    while pos + 64u64 <= n {
+        md5_compress(mut s.h, data, pos)
+        pos += 64u64
+    }
+
+    while pos < n {
+        s.block[s.buf_len] = data[pos]
+        s.buf_len = s.buf_len + 1u64
+        pos += 1u64
+    }
+}
+
+/// Finalize the MD5 state and return the 16-byte digest.
+@overflow(wrap)
+pub fn Md5State.finalize(mut s: Md5State) -> [u8; 16] {
+    let bit_len: u64 = s.total_len << 3u64
+    s.block[s.buf_len] = 0x80u8
+    s.buf_len = s.buf_len + 1u64
+
+    if s.buf_len > 56u64 {
+        while s.buf_len < 64u64 {
+            s.block[s.buf_len] = 0u8
+            s.buf_len = s.buf_len + 1u64
+        }
+        md5_compress(mut s.h, s.block, 0u64)
+        s.buf_len = 0u64
+    }
+
+    while s.buf_len < 56u64 {
+        s.block[s.buf_len] = 0u8
+        s.buf_len = s.buf_len + 1u64
+    }
+    std.bytes.store_u64_le_slice(mut s.block, 56u64, bit_len)
+    md5_compress(mut s.h, s.block, 0u64)
+
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut out, 0u64, s.h[0u64])
+    std.bytes.store_u32_le_slice(mut out, 4u64, s.h[1u64])
+    std.bytes.store_u32_le_slice(mut out, 8u64, s.h[2u64])
+    std.bytes.store_u32_le_slice(mut out, 12u64, s.h[3u64])
+    out
+}
+
+/// Compute MD5 over a single byte slice.
+pub fn md5(data: [u8]) -> [u8; 16] {
+    let s: Md5State = Md5State.new()
+    s.update(data)
+    s.finalize()
+}
+
+// ---------------------------------------------------------------------------
+// STUN / TURN Credential Key Derivation (RFC 5389 §15.4 & RFC 8489 §14.4/§14.6)
+// ---------------------------------------------------------------------------
+
+/// Compute the RFC 5389 §15.4 MD5 long-term credential key `MD5(username ":" realm ":" password)`
+/// with zero heap allocations. Callers should pass SASLprep/OpaqueString-normalized inputs.
+pub fn long_term_key_md5(username: [u8], realm: [u8], password: [u8]) -> [u8; 16] {
+    let colon: [u8; 1] = [0x3Au8]
+    let s: Md5State = Md5State.new()
+    s.update(username)
+    s.update(colon)
+    s.update(realm)
+    s.update(colon)
+    s.update(password)
+    s.finalize()
+}
+
+/// Compute the RFC 8489 §14.6 SHA-256 long-term credential key
+/// `SHA-256(username ":" realm ":" password)` with zero heap allocations.
+pub fn long_term_key_sha256(username: [u8], realm: [u8], password: [u8]) -> [u8; 32] {
+    let colon: [u8; 1] = [0x3Au8]
+    let s: Sha256State = Sha256State.new()
+    s.update(username)
+    s.update(colon)
+    s.update(realm)
+    s.update(colon)
+    s.update(password)
+    s.finalize()
+}
+
+/// Compute the RFC 8489 §14.4 `USERHASH` attribute value `SHA-256(username ":" realm)`
+/// with zero heap allocations.
+pub fn userhash_sha256(username: [u8], realm: [u8]) -> [u8; 32] {
+    let colon: [u8; 1] = [0x3Au8]
+    let s: Sha256State = Sha256State.new()
+    s.update(username)
+    s.update(colon)
+    s.update(realm)
+    s.finalize()
+}
+
+/// Compute the RFC 5389 §15.4 `MESSAGE-INTEGRITY` HMAC-SHA1 over a STUN message whose
+/// `MESSAGE-INTEGRITY` attribute begins at `mi_offset` (zero heap allocations).
+@inline
+@overflow(wrap)
+pub fn stun_integrity_sha1_at(msg: [u8], mi_offset: u64, key: [u8]) -> [u8; 20] {
+    let adj_len: u16 = (mi_offset + 24u64 - 20u64).to_u16()
+    let hdr4: [u8; 4] = [
+        msg[0u64],
+        msg[1u64],
+        (adj_len >> 8u16).to_u8(),
+        (adj_len & 0xFFu16).to_u8(),
+    ]
+    hmac_sha1_parts(key, hdr4, msg[4u64..mi_offset])
+}
+
+/// Compute the RFC 8489 §14.6 `MESSAGE-INTEGRITY-SHA256` HMAC-SHA256 over a STUN message whose
+/// `MESSAGE-INTEGRITY-SHA256` attribute begins at `mi_offset` with padded TLV length
+/// `attr_padded_len` (`4 + hmac_len`, typically `36`; zero heap allocations).
+@inline
+@overflow(wrap)
+pub fn stun_integrity_sha256_at(
+    msg: [u8],
+    mi_offset: u64,
+    attr_padded_len: u64,
+    key: [u8],
+) -> [u8; 32] {
+    let adj_len: u16 = (mi_offset + attr_padded_len - 20u64).to_u16()
+    let hdr4: [u8; 4] = [
+        msg[0u64],
+        msg[1u64],
+        (adj_len >> 8u16).to_u8(),
+        (adj_len & 0xFFu16).to_u8(),
+    ]
+    hmac_sha256_parts(key, hdr4, msg[4u64..mi_offset])
+}

@@ -1,0 +1,679 @@
+/// Comprehensive unit tests for STUN/TURN/ICE framing, MessageType bit decomposition,
+/// ChannelData UDP/TCP framing, demuxing, all 33 official attributes, builder ordering
+/// rules, and malformed wire rejection.
+namespace stun_turn_wire
+
+test "message_type_exhaustive_all_4096_methods_and_4_classes" {
+    let classes: [MessageClass; 4] = [.Request, .Indication, .SuccessResponse, .ErrorResponse]
+    let m: u16 = 0u16
+    while m <= 0x0FFFu16 {
+        let method: MessageMethod = MessageMethod.new(m)?
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            let cls: MessageClass = classes[ci]
+            let mt: MessageType = MessageType.from_class_method(cls, method)
+            assert (mt.raw & 0xC000u16) == 0u16
+            assert mt.class() == cls
+            assert mt.method() == method
+            assert mt.has_class(cls)
+            assert mt.has_method(method)
+            let round: MessageType = MessageType.from_u16(mt.raw)?
+            assert round == mt
+            ci += 1u64
+        }
+        m += 1u16
+    }
+
+    // Known RFC 5389 / RFC 5766 wire encodings
+    assert MessageType.from_class_method(.Request, METHOD_BINDING).raw == 0x0001u16
+    assert MessageType.from_class_method(.Indication, METHOD_BINDING).raw == 0x0011u16
+    assert MessageType.from_class_method(.SuccessResponse, METHOD_BINDING).raw == 0x0101u16
+    assert MessageType.from_class_method(.ErrorResponse, METHOD_BINDING).raw == 0x0111u16
+    assert MessageType.from_class_method(.Request, METHOD_ALLOCATE).raw == 0x0003u16
+    assert MessageType.from_class_method(.SuccessResponse, METHOD_ALLOCATE).raw == 0x0103u16
+    assert MessageType.from_class_method(.Request, METHOD_REFRESH).raw == 0x0004u16
+    assert MessageType.from_class_method(.Indication, METHOD_SEND).raw == 0x0016u16
+    assert MessageType.from_class_method(.Indication, METHOD_DATA).raw == 0x0017u16
+    assert MessageType.from_class_method(.Request, METHOD_CREATE_PERMISSION).raw == 0x0008u16
+    assert MessageType.from_class_method(.Request, METHOD_CHANNEL_BIND).raw == 0x0009u16
+
+    // Out-of-range method & non-zero top 2 bits must fail
+    let bad_method: bool = (try {
+        let _ = MessageMethod.new(0x1000u16)?
+        false
+    } catch {
+        StunError.InvalidMethod { raw: 0x1000u16 } => true,
+        _ => ?,
+    })
+    assert bad_method
+
+    let bad_bits: bool = (try {
+        let _ = MessageType.from_u16(0x4001u16)?
+        false
+    } catch {
+        StunError.NotStun => true,
+        _ => ?,
+    })
+    assert bad_bits
+}
+
+test "header_early_not_stun_vs_truncated_and_unaligned" {
+    let tid: TransactionId = TransactionId.from_u32s(1u32, 2u32, 3u32)
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_BINDING, tid)
+    let valid: [u8] = b.as_bytes()
+
+    // Every strict prefix 0..20 of a valid STUN header must yield Truncated
+    let l: u64 = 0u64
+    while l < 20u64 {
+        let is_trunc: bool = (try {
+            let _ = MessageHeader.parse(valid[0u64..l])?
+            false
+        } catch {
+            StunError.Truncated { expected: 20u64, actual } => actual == l,
+            _ => ?,
+        })
+        assert is_trunc
+        l += 1u64
+    }
+
+    // Non-zero top 2 bits even on 1-byte prefix yields NotStun
+    let bad_top: [u8; 1] = [0x80u8]
+    let not_stun_1: bool = (try {
+        let _ = MessageHeader.parse(bad_top)?
+        false
+    } catch {
+        StunError.NotStun => true,
+        _ => ?,
+    })
+    assert not_stun_1
+
+    // Bad cookie byte on 6-byte prefix yields NotStun
+    let bad_cookie: [u8; 6] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x21u8, 0xFFu8]
+    let not_stun_2: bool = (try {
+        let _ = MessageHeader.parse(bad_cookie)?
+        false
+    } catch {
+        StunError.NotStun => true,
+        _ => ?,
+    })
+    assert not_stun_2
+
+    // Unaligned message length (not a multiple of 4) yields UnalignedLength
+    let bad_len: Vec<u8> = valid.to_vec()
+    bad_len[3u64] = 3u8
+    let is_unaligned: bool = (try {
+        let _ = MessageHeader.parse(bad_len.view_of())?
+        false
+    } catch {
+        StunError.UnalignedLength { length: 3u16 } => true,
+        _ => ?,
+    })
+    assert is_unaligned
+}
+
+test "demux_stun_channel_data_and_other" {
+    let tid: TransactionId = TransactionId.from_u32s(0xAAAA_BBBBu32, 0xCCCC_DDDDu32, 0xEEEE_FFFFu32)
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_BINDING, tid)
+    assert is_stun(b.as_bytes())
+    assert !is_channel_data(b.as_bytes())
+    assert demux_packet(b.as_bytes()) == .Stun
+
+    let ch_udp: Vec<u8> = encode_channel_data(0x4000u16, [1u8, 2u8, 3u8], false)?
+    assert !is_stun(ch_udp.view_of())
+    assert is_channel_data(ch_udp.view_of())
+    assert demux_packet(ch_udp.view_of()) == .ChannelData
+
+    // DTLS ClientHello (first byte 22) and RTP v2 (first byte 0x80) -> Other
+    let dtls: [u8; 24] = [22u8; 24]
+    assert demux_packet(dtls) == .Other
+    let rtp: [u8; 24] = [0x80u8; 24]
+    assert demux_packet(rtp) == .Other
+    assert demux_packet([]) == .Other
+}
+
+test "channel_data_udp_and_tcp_framing_roundtrip" {
+    let payload: [u8; 5] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x42u8]
+
+    // UDP framing: 4 + 5 = 9 bytes (no padding)
+    let udp: Vec<u8> = encode_channel_data(0x4001u16, payload, false)?
+    assert udp.len() == 9u64
+    let v_udp: ChannelDataView = ChannelDataView.parse(udp.view_of())?
+    assert v_udp.channel == 0x4001u16
+    assert v_udp.length == 5u16
+    assert v_udp.wire_len_udp == 9u64
+    assert v_udp.wire_len_tcp == 12u64
+    assert std.bytes.eq(v_udp.payload(udp.view_of()), payload)
+
+    // parse_tcp must reject unpadded 9-byte frame as Truncated(12)
+    let tcp_trunc: bool = (try {
+        let _ = ChannelDataView.parse_tcp(udp.view_of())?
+        false
+    } catch {
+        StunError.Truncated { expected: 12u64, actual: 9u64 } => true,
+        _ => ?,
+    })
+    assert tcp_trunc
+
+    // TCP framing: 4 + pad4(5) = 12 bytes (3 zero pad bytes)
+    let tcp: Vec<u8> = encode_channel_data(0x7FFFu16, payload, true)?
+    assert tcp.len() == 12u64
+    assert tcp[9u64] == 0u8 && tcp[10u64] == 0u8 && tcp[11u64] == 0u8
+    let v_tcp: ChannelDataView = ChannelDataView.parse_tcp(tcp.view_of())?
+    assert v_tcp.channel == 0x7FFFu16
+    assert std.bytes.eq(v_tcp.payload(tcp.view_of()), payload)
+
+    // Boundary check: 0x3FFF and 0x8000 must fail InvalidChannelNumber
+    let bad_lo: bool = (try {
+        let _ = encode_channel_data(0x3FFFu16, payload, false)?
+        false
+    } catch {
+        StunError.InvalidChannelNumber { channel: 0x3FFFu16 } => true,
+        _ => ?,
+    })
+    assert bad_lo
+
+    let bad_hi: bool = (try {
+        let _ = ChannelDataView.parse([0x80u8, 0x00u8, 0x00u8, 0x00u8])?
+        false
+    } catch {
+        StunError.InvalidChannelNumber { channel: 0x8000u16 } => true,
+        _ => ?,
+    })
+    assert bad_hi
+}
+
+test "all_stun_and_ice_attributes_roundtrip" {
+    let tid: TransactionId = TransactionId.from_u32s(0x0102_0304u32, 0x0506_0708u32, 0x090A_0B0Cu32)
+    let v4_a: SocketAddr = SocketAddr.v4(198u8, 51u8, 100u8, 7u8, 54321u16)
+    let v6_a: SocketAddr = SocketAddr.v6_segments(
+        0x2001u16, 0x0DB8u16, 0xCAFEu16, 0xBABEu16,
+        0x0001u16, 0x0002u16, 0x0003u16, 0x0004u16,
+        4433u16,
+    )
+    let alt_v4: SocketAddr = SocketAddr.v4(203u8, 0u8, 113u8, 9u8, 3478u16)
+
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_BINDING, tid)
+    b.add_mapped_address(v4_a)?
+    b.add_xor_mapped_address(v6_a)?
+    b.add_alternate_server(alt_v4)?
+    b.add_alternate_domain("stun.example.net")?
+    b.add_username("ufragL:ufragR")?
+    b.add_realm("turn.example.net")?
+    b.add_nonce("nonce-xyz-123")?
+    b.add_software("stun_turn_wire/0.1.0")?
+    b.add_priority(0x7E00_1EFFu32)?
+    b.add_use_candidate()?
+    b.add_ice_controlling(0x1122_3344_5566_7788u64)?
+    b.add_ice_controlled(0x8877_6655_4433_2211u64)?
+    b.add_password_algorithms([.Md5, .Sha256])?
+    b.add_password_algorithm(.Sha256)?
+    let uh: [u8; 32] = userhash_sha256("ufragL:ufragR", "turn.example.net")
+    b.add_userhash(uh)?
+    b.add_raw_attr(0x8099u16, [0xCAu8, 0xFEu8, 0x01u8])?
+    b.add_fingerprint()?
+
+    let wire: [u8] = b.as_bytes()
+    let msg: StunMessageView = StunMessageView.parse_verified(wire)?
+    let it: AttrIter = msg.attrs()
+    let seen: u64 = 0u64
+    loop {
+        let .Some(raw) = it.next_valid(wire) else { break }
+        let dec: AttrView = decode_attr_view(raw, wire, tid)?
+        match dec {
+            .MappedAddress(a) => assert a == v4_a,
+            .XorMappedAddress(a) => assert a == v6_a,
+            .AlternateServer(a) => assert a == alt_v4,
+            .AlternateDomain(sp) => assert std.bytes.eq(sp.slice(wire), "stun.example.net"),
+            .Username(sp) => assert std.bytes.eq(sp.slice(wire), "ufragL:ufragR"),
+            .Realm(sp) => assert std.bytes.eq(sp.slice(wire), "turn.example.net"),
+            .Nonce(sp) => assert std.bytes.eq(sp.slice(wire), "nonce-xyz-123"),
+            .Software(sp) => assert std.bytes.eq(sp.slice(wire), "stun_turn_wire/0.1.0"),
+            .Priority(p) => assert p == 0x7E00_1EFFu32,
+            .UseCandidate => (),
+            .IceControlling(v) => assert v == 0x1122_3344_5566_7788u64,
+            .IceControlled(v) => assert v == 0x8877_6655_4433_2211u64,
+            .PasswordAlgorithms(sp) => {
+                let pi: PasswordAlgorithmsIter = PasswordAlgorithmsIter.from_span(sp)
+                let .Some(e0) = pi.next(wire)? else { assert false; return }
+                let .Some(e1) = pi.next(wire)? else { assert false; return }
+                assert e0.kind == .Md5
+                assert e1.kind == .Sha256
+                assert pi.next(wire)? is .None
+            },
+            .PasswordAlgorithm(e) => assert e.kind == .Sha256,
+            .Userhash(sp) => assert std.bytes.eq(sp.slice(wire), uh),
+            .Unknown { attr_type, value } => {
+                assert attr_type == 0x8099u16
+                assert !is_comprehension_required(attr_type)
+                assert std.bytes.eq(value.slice(wire), [0xCAu8, 0xFEu8, 0x01u8])
+            },
+            .Fingerprint { .. } => (),
+            _ => assert false,
+        }
+        seen += 1u64
+    }
+    assert seen == 17u64
+}
+
+test "all_turn_and_error_attributes_roundtrip" {
+    let tid: TransactionId = TransactionId.from_u32s(0xDEAD_BEEFu32, 0x1234_5678u32, 0x9ABC_DEF0u32)
+    let peer: SocketAddr = SocketAddr.v4(10u8, 20u8, 30u8, 40u8, 9000u16)
+    let relayed: SocketAddr = SocketAddr.v6_segments(
+        0xFD00u16, 0x1111u16, 0x2222u16, 0x3333u16,
+        0x4444u16, 0x5555u16, 0x6666u16, 0x7777u16,
+        49152u16,
+    )
+
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_ALLOCATE, tid)
+    b.add_channel_number(0x4123u16)?
+    b.add_lifetime(3600u32)?
+    b.add_xor_peer_address(peer)?
+    b.add_xor_relayed_address(relayed)?
+    b.add_data([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8])?
+    b.add_even_port(true)?
+    b.add_requested_transport(TRANSPORT_UDP)?
+    b.add_dont_fragment()?
+    b.add_reservation_token(0x0123_4567_89AB_CDEFu64)?
+    b.add_requested_address_family(.Ipv6)?
+    b.add_additional_address_family(.Ipv6)?
+    b.add_connection_id(0xFEED_FACEu32)?
+    b.add_fingerprint()?
+
+    let wire: [u8] = b.as_bytes()
+    let msg: StunMessageView = StunMessageView.parse_verified(wire)?
+    let it: AttrIter = msg.attrs()
+    let seen: u64 = 0u64
+    loop {
+        let .Some(raw) = it.next_valid(wire) else { break }
+        let dec: AttrView = decode_attr_view(raw, wire, tid)?
+        match dec {
+            .ChannelNumber(ch) => assert ch == 0x4123u16,
+            .Lifetime(secs) => assert secs == 3600u32,
+            .XorPeerAddress(a) => assert a == peer,
+            .XorRelayedAddress(a) => assert a == relayed,
+            .Data(sp) => assert std.bytes.eq(sp.slice(wire), [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8]),
+            .EvenPort { reserve_next } => assert reserve_next,
+            .RequestedTransport(p) => assert p == TRANSPORT_UDP,
+            .DontFragment => (),
+            .ReservationToken(tk) => assert tk == 0x0123_4567_89AB_CDEFu64,
+            .RequestedAddressFamily(f) => assert f == .Ipv6,
+            .AdditionalAddressFamily(f) => assert f == .Ipv6,
+            .ConnectionId(id) => assert id == 0xFEED_FACEu32,
+            .Fingerprint { .. } => (),
+            _ => assert false,
+        }
+        seen += 1u64
+    }
+    assert seen == 13u64
+
+    // Reuse builder via .reset() for an Error Response with ERROR-CODE, ADDRESS-ERROR-CODE, UNKNOWN-ATTRIBUTES
+    b.reset(MessageType.from_class_method(.ErrorResponse, METHOD_ALLOCATE), tid)
+    b.add_error_code(ERR_UNKNOWN_ATTRIBUTE, "Unknown Attribute")?
+    b.add_address_error_code(.Ipv6, ERR_ADDRESS_FAMILY_NOT_SUPPORTED, "IPv6 disabled")?
+    b.add_unknown_attributes([0x0017u16, 0x0018u16, 0x0022u16])?
+    b.add_fingerprint()?
+
+    let err_wire: [u8] = b.as_bytes()
+    let emsg: StunMessageView = StunMessageView.parse_verified(err_wire)?
+    assert emsg.class() == .ErrorResponse
+    assert emsg.class().is_response()
+    let eit: AttrIter = emsg.attrs()
+    let eseen: u64 = 0u64
+    loop {
+        let .Some(raw) = eit.next_valid(err_wire) else { break }
+        let dec: AttrView = decode_attr_view(raw, err_wire, tid)?
+        match dec {
+            .ErrorCode(ec) => {
+                assert ec.code == 420u16
+                assert std.bytes.eq(ec.reason.slice(err_wire), "Unknown Attribute")
+            },
+            .AddressErrorCode(aec) => {
+                assert aec.family == .Ipv6
+                assert aec.code == 440u16
+                assert std.bytes.eq(aec.reason.slice(err_wire), "IPv6 disabled")
+            },
+            .UnknownAttributes(sp) => {
+                let uai: UnknownAttrsIter = UnknownAttrsIter.from_span(sp)
+                assert uai.remaining_count() == 3u64
+                assert uai.next(err_wire) == .Some(0x0017u16)
+                assert uai.next(err_wire) == .Some(0x0018u16)
+                assert uai.next(err_wire) == .Some(0x0022u16)
+                assert uai.next(err_wire) is .None
+            },
+            .Fingerprint { .. } => (),
+            _ => assert false,
+        }
+        eseen += 1u64
+    }
+    assert eseen == 4u64
+}
+
+test "builder_ordering_and_validation_errors" {
+    let tid: TransactionId = TransactionId.zero()
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_BINDING, tid)
+    b.add_message_integrity("pw")?
+
+    // Normal attribute after MESSAGE-INTEGRITY must fail AttributeOrder
+    let ord1: bool = (try {
+        b.add_software("late")?
+        false
+    } catch {
+        StunError.AttributeOrder { attr_type: 0x8022u16 } => true,
+        _ => ?,
+    })
+    assert ord1
+
+    // Duplicate MESSAGE-INTEGRITY must fail
+    let ord2: bool = (try {
+        b.add_message_integrity("pw")?
+        false
+    } catch {
+        StunError.AttributeOrder { attr_type: 0x0008u16 } => true,
+        _ => ?,
+    })
+    assert ord2
+
+    // FINGERPRINT is allowed after MESSAGE-INTEGRITY, then duplicate FINGERPRINT must fail
+    b.add_fingerprint()?
+    let ord3: bool = (try {
+        b.add_fingerprint()?
+        false
+    } catch {
+        StunError.AttributeOrder { attr_type: 0x8028u16 } => true,
+        _ => ?,
+    })
+    assert ord3
+
+    // SHA-1 integrity after SHA-256 integrity must fail
+    b.reset(MessageType.from_class_method(.Request, METHOD_BINDING), tid)
+    b.add_message_integrity_sha256("pw")?
+    let ord4: bool = (try {
+        b.add_message_integrity("pw")?
+        false
+    } catch {
+        StunError.AttributeOrder { attr_type: 0x0008u16 } => true,
+        _ => ?,
+    })
+    assert ord4
+
+    // Raw injection of FINGERPRINT/MESSAGE-INTEGRITY must fail
+    b.reset(MessageType.from_class_method(.Request, METHOD_BINDING), tid)
+    let raw_fp: bool = (try {
+        b.add_raw_attr(ATTR_FINGERPRINT, [0u8, 0u8, 0u8, 0u8])?
+        false
+    } catch {
+        StunError.AttributeOrder { attr_type: 0x8028u16 } => true,
+        _ => ?,
+    })
+    assert raw_fp
+
+    // Out-of-range error code must fail
+    let bad_ec: bool = (try {
+        b.add_error_code(299u16, "too low")?
+        false
+    } catch {
+        StunError.InvalidErrorCode { .. } => true,
+        _ => ?,
+    })
+    assert bad_ec
+
+    // ADDITIONAL-ADDRESS-FAMILY rejects IPv4 per RFC 8656 §18.11
+    let bad_aaf: bool = (try {
+        b.add_additional_address_family(.Ipv4)?
+        false
+    } catch {
+        StunError.InvalidAttributeData { attr_type: 0x8000u16 } => true,
+        _ => ?,
+    })
+    assert bad_aaf
+}
+
+test "malformed_attributes_and_trailing_after_fingerprint_ignored" {
+    let tid: TransactionId = TransactionId.from_u32s(10u32, 20u32, 30u32)
+
+    // Invalid UTF-8 in USERNAME must fail InvalidUtf8
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_BINDING, tid)
+    b.add_raw_attr(ATTR_USERNAME, [0xFFu8, 0xFEu8, 0x80u8])?
+    let wire1: [u8] = b.as_bytes()
+    let m1: StunMessageView = StunMessageView.parse(wire1)?
+    let .Some(r1) = m1.find_attr(wire1, ATTR_USERNAME) else { assert false; return }
+    let bad_utf8: bool = (try {
+        let _ = decode_attr_view(r1, wire1, tid)?
+        false
+    } catch {
+        StunError.InvalidUtf8 { .. } => true,
+        _ => ?,
+    })
+    assert bad_utf8
+
+    // Invalid address family (0x03) in XOR-MAPPED-ADDRESS must fail InvalidAddressFamily
+    b.reset(MessageType.from_class_method(.SuccessResponse, METHOD_BINDING), tid)
+    b.add_raw_attr(ATTR_XOR_MAPPED_ADDRESS, [0u8, 3u8, 0u8, 80u8, 1u8, 2u8, 3u8, 4u8])?
+    let wire2: [u8] = b.as_bytes()
+    let m2: StunMessageView = StunMessageView.parse(wire2)?
+    let .Some(r2) = m2.find_attr(wire2, ATTR_XOR_MAPPED_ADDRESS) else { assert false; return }
+    let bad_fam: bool = (try {
+        let _ = decode_attr_view(r2, wire2, tid)?
+        false
+    } catch {
+        StunError.InvalidAddressFamily { family: 3u8 } => true,
+        _ => ?,
+    })
+    assert bad_fam
+
+    // Trailing attributes after FINGERPRINT must be ignored by AttrIter while FINGERPRINT still verifies
+    b.reset(MessageType.from_class_method(.Request, METHOD_BINDING), tid)
+    b.add_priority(42u32)?
+    b.add_fingerprint()?
+    let trailing: Vec<u8> = b.as_bytes().to_vec()
+    // Append a SOFTWARE attribute after FINGERPRINT and bump header.length by 8
+    trailing.push(0x80u8)
+    trailing.push(0x22u8)
+    trailing.push(0x00u8)
+    trailing.push(0x01u8)
+    trailing.push(0x41u8)
+    trailing.push(0x00u8)
+    trailing.push(0x00u8)
+    trailing.push(0x00u8)
+    let new_len: u16 = std.bytes.load_u16_be(trailing.view_of(), 2u64) + 8u16
+    trailing[2u64] = (new_len >> 8u16).to_u8()
+    trailing[3u64] = (new_len & 0xFFu16).to_u8()
+
+    let m3: StunMessageView = StunMessageView.parse_verified(trailing.view_of())?
+    assert m3.find_attr(trailing.view_of(), ATTR_PRIORITY) is .Some(_)
+    assert m3.find_attr(trailing.view_of(), ATTR_FINGERPRINT) is .Some(_)
+    assert m3.find_attr(trailing.view_of(), ATTR_SOFTWARE) is .None
+}
+
+test "attribute_and_method_name_metadata" {
+    assert METHOD_BINDING.name() == "Binding"
+    assert METHOD_ALLOCATE.name() == "Allocate"
+    assert METHOD_REFRESH.name() == "Refresh"
+    assert METHOD_SEND.name() == "Send"
+    assert METHOD_DATA.name() == "Data"
+    assert METHOD_CREATE_PERMISSION.name() == "CreatePermission"
+    assert METHOD_CHANNEL_BIND.name() == "ChannelBind"
+    assert attr_name(ATTR_XOR_MAPPED_ADDRESS) == "XOR-MAPPED-ADDRESS"
+    assert attr_name(ATTR_FINGERPRINT) == "FINGERPRINT"
+    assert attr_name(ATTR_MESSAGE_INTEGRITY_SHA256) == "MESSAGE-INTEGRITY-SHA256"
+    assert attr_name(ATTR_ICE_CONTROLLING) == "ICE-CONTROLLING"
+    assert is_comprehension_required(ATTR_XOR_MAPPED_ADDRESS)
+    assert is_comprehension_required(ATTR_PRIORITY)
+    assert !is_comprehension_required(ATTR_FINGERPRINT)
+    assert !is_comprehension_required(ATTR_SOFTWARE)
+    assert !is_comprehension_required(ATTR_ICE_CONTROLLED)
+}
+
+test "attribute_padding_all_four_remainders_0_1_2_3" {
+    let tid: TransactionId = TransactionId.from_u32s(1u32, 2u32, 3u32)
+    let samples: [str; 8] = ["", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg"]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let s: str = samples[i]
+        let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_BINDING, tid)
+        b.add_software(s)?
+        let wire: [u8] = b.as_bytes()
+        assert wire.len() == HEADER_LEN + 4u64 + pad4(s.len())
+        let msg: StunMessageView = StunMessageView.parse(wire)?
+        let .Some(raw) = msg.find_attr(wire, ATTR_SOFTWARE) else { assert false; return }
+        assert raw.value_len.to_u64() == s.len()
+        assert raw.padded_total == 4u64 + pad4(s.len())
+        assert std.bytes.eq(raw.value(wire), s)
+        i += 1u64
+    }
+}
+
+test "xor_address_edge_ips_and_ports_ipv4_and_ipv6" {
+    let tid: TransactionId = TransactionId.from_u32s(0xFFFF_FFFFu32, 0x0000_0000u32, 0xA5A5_5A5Au32)
+    let addrs: [SocketAddr; 4] = [
+        SocketAddr.v4(0u8, 0u8, 0u8, 0u8, 0u16),
+        SocketAddr.v4(255u8, 255u8, 255u8, 255u8, 65535u16),
+        SocketAddr.v6([0u8; 16], 0u16),
+        SocketAddr.v6([0xFFu8; 16], 65535u16),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let a: SocketAddr = addrs[i]
+        let b: StunMessageBuilder = StunMessageBuilder.success_response(METHOD_BINDING, tid)
+        b.add_xor_mapped_address(a)?
+        b.add_mapped_address(a)?
+        let wire: [u8] = b.as_bytes()
+        let msg: StunMessageView = StunMessageView.parse(wire)?
+        let .Some(rx) = msg.find_attr(wire, ATTR_XOR_MAPPED_ADDRESS) else { assert false; return }
+        let .Some(rm) = msg.find_attr(wire, ATTR_MAPPED_ADDRESS) else { assert false; return }
+        assert parse_xor_address(rx.value(wire), tid, ATTR_XOR_MAPPED_ADDRESS)? == a
+        assert parse_mapped_address(rm.value(wire), ATTR_MAPPED_ADDRESS)? == a
+        i += 1u64
+    }
+}
+
+test "error_code_valid_range_and_invalid_rejections" {
+    let tid: TransactionId = TransactionId.zero()
+    let codes: [u16; 7] = [300u16, 400u16, 401u16, 420u16, 438u16, 487u16, 699u16]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let b: StunMessageBuilder = StunMessageBuilder.error_response(METHOD_BINDING, tid)
+        b.add_error_code(codes[i], "err")?
+        let wire: [u8] = b.as_bytes()
+        let msg: StunMessageView = StunMessageView.parse(wire)?
+        let .Some(r) = msg.find_attr(wire, ATTR_ERROR_CODE) else { assert false; return }
+        let ec: ErrorCodeView = parse_error_code(r.value(wire), r.value_offset)?
+        assert ec.code == codes[i]
+        i += 1u64
+    }
+
+    // Reject class = 2, class = 7, number = 100
+    let bad_c2: [u8; 4] = [0u8, 0u8, 2u8, 0u8]
+    assert (try { let _ = parse_error_code(bad_c2, 0u64)?; false } catch { StunError.InvalidErrorCode { .. } => true, _ => ? })
+    let bad_c7: [u8; 4] = [0u8, 0u8, 7u8, 0u8]
+    assert (try { let _ = parse_error_code(bad_c7, 0u64)?; false } catch { StunError.InvalidErrorCode { .. } => true, _ => ? })
+    let bad_n100: [u8; 4] = [0u8, 0u8, 4u8, 100u8]
+    assert (try { let _ = parse_error_code(bad_n100, 0u64)?; false } catch { StunError.InvalidErrorCode { .. } => true, _ => ? })
+}
+
+test "turn_even_port_exact_wire_bytes" {
+    let tid: TransactionId = TransactionId.zero()
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_ALLOCATE, tid)
+    b.add_even_port(true)?
+    b.add_even_port(false)?
+    let wire: [u8] = b.as_bytes()
+    // First EVEN-PORT (R=1): 00 18 00 01 80 00 00 00
+    assert std.bytes.eq(wire[20u64..28u64], [0x00u8, 0x18u8, 0x00u8, 0x01u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8])
+    // Second EVEN-PORT (R=0): 00 18 00 01 00 00 00 00
+    assert std.bytes.eq(wire[28u64..36u64], [0x00u8, 0x18u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+    assert parse_even_port([0x80u8])?
+    assert !parse_even_port([0x00u8])?
+}
+
+test "turn_send_and_data_indications_roundtrip" {
+    let tid: TransactionId = TransactionId.from_u32s(0x5555_1111u32, 0x6666_2222u32, 0x7777_3333u32)
+    let peer: SocketAddr = SocketAddr.v4(198u8, 51u8, 100u8, 200u8, 34567u16)
+
+    // TURN Send Indication (0x0016)
+    let bs: StunMessageBuilder = StunMessageBuilder.indication(METHOD_SEND, tid)
+    bs.add_xor_peer_address(peer)?
+    bs.add_dont_fragment()?
+    bs.add_data("rtp-media-packet")?
+    bs.add_fingerprint()?
+    let swire: [u8] = bs.as_bytes()
+    let sv: StunMessageView = StunMessageView.parse_verified(swire)?
+    assert sv.class() == .Indication
+    assert sv.method() == METHOD_SEND
+    assert !sv.class().is_response()
+
+    // TURN Data Indication (0x0017)
+    let bd: StunMessageBuilder = StunMessageBuilder.indication(METHOD_DATA, tid)
+    bd.add_xor_peer_address(peer)?
+    bd.add_data("peer-response-payload")?
+    bd.add_fingerprint()?
+    let dwire: [u8] = bd.as_bytes()
+    let dv: StunMessageView = StunMessageView.parse_verified(dwire)?
+    assert dv.class() == .Indication
+    assert dv.method() == METHOD_DATA
+}
+
+test "turn_create_permission_multiple_peers_and_channel_bind" {
+    let tid: TransactionId = TransactionId.from_u32s(0x0A0B_0C0Du32, 0x0E0F_1011u32, 0x1213_1415u32)
+    let p1: SocketAddr = SocketAddr.v4(192u8, 0u8, 2u8, 10u8, 0u16)
+    let p2: SocketAddr = SocketAddr.v4(192u8, 0u8, 2u8, 20u8, 0u16)
+
+    // RFC 5766 §9.1: CreatePermission may carry multiple XOR-PEER-ADDRESS attributes
+    let b: StunMessageBuilder = StunMessageBuilder.request(METHOD_CREATE_PERMISSION, tid)
+    b.add_xor_peer_address(p1)?
+    b.add_xor_peer_address(p2)?
+    b.add_fingerprint()?
+    let wire: [u8] = b.as_bytes()
+    let v: StunMessageView = StunMessageView.parse_verified(wire)?
+    assert v.method() == METHOD_CREATE_PERMISSION
+    let it: AttrIter = v.attrs()
+    let peers_seen: u64 = 0u64
+    loop {
+        let .Some(raw) = it.next_valid(wire) else { break }
+        let dec: AttrView = decode_attr_view(raw, wire, tid)?
+        match dec {
+            .XorPeerAddress(a) => {
+                if peers_seen == 0u64 { assert a == p1 } else { assert a == p2 }
+                peers_seen += 1u64
+            },
+            _ => (),
+        }
+    }
+    assert peers_seen == 2u64
+
+    // ChannelBind (0x0009)
+    let cb: StunMessageBuilder = StunMessageBuilder.request(METHOD_CHANNEL_BIND, tid)
+    cb.add_channel_number(0x4000u16)?
+    cb.add_xor_peer_address(SocketAddr.v4(192u8, 0u8, 2u8, 10u8, 5004u16))?
+    cb.add_fingerprint()?
+    let cb_v: StunMessageView = StunMessageView.parse_verified(cb.as_bytes())?
+    assert cb_v.method() == METHOD_CHANNEL_BIND
+}
+
+test "header_write_into_and_transaction_id_helpers" {
+    let tid: TransactionId = TransactionId.from_u32s(0x1122_3344u32, 0x5566_7788u32, 0x99AA_BBCCu32)
+    let (w0, w1, w2) = tid.to_u32s()
+    assert w0 == 0x1122_3344u32 && w1 == 0x5566_7788u32 && w2 == 0x99AA_BBCCu32
+    let tid2: TransactionId = TransactionId.from_slice(tid.bytes, 0u64)?
+    assert tid2 == tid
+
+    let hdr: MessageHeader = MessageHeader {
+        msg_type: MessageType.from_class_method(.Request, METHOD_REFRESH),
+        length: 0u16,
+        cookie: MAGIC_COOKIE,
+        transaction_id: tid,
+    }
+    let out: [u8; 20] = [0u8; 20]
+    hdr.write_into(mut out)?
+    let parsed: MessageHeader = MessageHeader.parse(out)?
+    assert parsed == hdr
+
+    let small: [u8; 19] = [0u8; 19]
+    let too_small: bool = (try {
+        hdr.write_into(mut small)?
+        false
+    } catch {
+        StunError.BufferTooSmall { expected: 20u64, actual: 19u64 } => true,
+        _ => ?,
+    })
+    assert too_small
+}
