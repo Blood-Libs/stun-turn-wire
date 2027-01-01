@@ -1,0 +1,26 @@
+# stun-turn-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc RFC 5389/8489 STUN, RFC 8656 TURN & RFC 8445 ICE binary wire codec, 33 attributes, ChannelData demux & pure CRC32/HMAC-SHA1/SHA256/MD5
+
+- Version: v0.1.0
+- Package name: stun_turn_wire
+- Install: `blood pkg add github:Blood-Libs/stun-turn-wire@v0.1.0 --name stun_turn_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/stun-turn-wire
+- Docs: https://blood-libs.github.io/stun-turn-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.250 ms vs Rust 0.300 ms (1.20x Rust/Blood)
+- WASM32: Blood 0.278 ms vs Rust 0.499 ms
+- Native ELF: Blood 149.8 KiB vs Rust 310.9 KiB (-52%)
+- Peak RSS: Blood 1600 KiB vs Rust 2168 KiB (-26%)
+
+## Modules (5 source files, 4859 LOC, 44 pub fn)
+- `attributes.blood` (968 LOC, 18 pub fn, 65 pub types)
+- `builder.blood` (718 LOC, 0 pub fn, 1 pub types)
+- `error.blood` (43 LOC, 0 pub fn, 1 pub types)
+- `header.blood` (761 LOC, 7 pub fn, 25 pub types)
+- `integrity.blood` (825 LOC, 19 pub fn, 4 pub types)
