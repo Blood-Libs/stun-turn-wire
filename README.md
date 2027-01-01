@@ -1,8 +1,18 @@
 # `stun_turn_wire` — Pure Blood Zero-Alloc STUN / TURN / ICE Wire Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/stun-turn-wire@v0.1.0 --name stun_turn_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/stun-turn-wire/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/stun-turn-wire/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/stun-turn-wire@v0.1.0 --name stun_turn_wire`
+> **Docs & Benchmarks:** [blood-libs.github.io/stun-turn-wire/](https://blood-libs.github.io/stun-turn-wire/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Security & Crypto
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.250 ms | 0.300 ms | **Blood 1.20× faster** |
+| WASM32 `Oz` gz | 7.5 KiB | 18.8 KiB | -60% |
+| Native ELF / RSS | 149.8 KiB / 1600 KiB | 310.9 KiB / 2168 KiB | -52% ELF |
+| LLVM Tests | 32/32 passed (1.35s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Complete, clean-room, zero-allocation binary wire codec for **STUN (RFC 5389 / RFC 8489)**,
 **TURN (RFC 5766 / RFC 8656 / RFC 6062)**, and **ICE (RFC 8445)** in pure **Blood `v0.0.26`**,
